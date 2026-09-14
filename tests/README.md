@@ -1,0 +1,87 @@
+# Window lifecycle regression validation
+
+These executable test projects target .NET 10 and add no NuGet dependencies.
+They link production source into small test programs with platform fakes.
+Run them with `dotnet run`, not `dotnet test`.
+
+## Preparation status
+
+The draft was prepared with AI assistance. Exact patch application/reversal,
+source hashes, whitespace, and linked source paths were checked on Linux.
+No .NET SDK or Windows runtime was available there: **C# compilation, these
+managed tests, PowerShell execution, and real Windows/Shell tests have not
+been run during preparation.** Expected outcomes below are not test results.
+
+## Build and run
+
+On Windows with the .NET 10 SDK, from the repository root:
+
+```powershell
+.\tools\Test-On-Windows.ps1
+```
+
+The script builds the application and manual probe, then runs all three
+managed suites. It writes a transcript to a unique file in the user's temp
+directory. It does not launch MVD/the probe, manipulate virtual desktops,
+or restart Explorer.
+
+Individual suites can also be run from the repository root:
+
+```powershell
+dotnet run --project tests/MaximizeToVirtualDesktop.PolicyTests -c Release
+dotnet run --project tests/MaximizeToVirtualDesktop.CleanupTests -c Release
+dotnet run --project tests/MaximizeToVirtualDesktop.AdmissionTests -c Release
+```
+
+| Suite | Scope | Not covered |
+|---|---|---|
+| PolicyTests | Native maximize intent, wrapping timestamps, hidden-window debounce, fallback policy | Win32/COM |
+| CleanupTests | Production manager/tracker with failures, retries, reentrancy, visibility changes, stale entries | Real Shell deletion/migration and COM references |
+| AdmissionTests | Production monitor and admission policy with fake WinEvents/UI queue | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
+
+A fake with a `cloaked` flag does not prove that the real DWM adapter works.
+Likewise, fake Shell migration is a model to review, not evidence of actual
+hidden-window migration on Windows.
+
+## Manual Windows checklist (expected outcomes)
+
+Use a disposable session or VM before testing input-lock scenarios. Record
+Windows build/revision, architecture, monitor layout, MVD commit, trigger mode,
+application version, repetitions, and observed result.
+
+| Scenario | Expected outcome to verify |
+|---|---|
+| Native Shift+maximize in inverted mode, then release Shift | No extra virtual desktop |
+| Maximize, drag-to-restore, drag, maximize again repeatedly | Input remains responsive; no deletion during move/size |
+| Actual window destruction | Only the tracked temporary desktop is cleaned up |
+| Close to tray, reopen same HWND | Hidden state preserved; reopening is on a valid fallback desktop |
+| Short hide/show or Shell cloaking | No destructive close interpretation |
+| Minimize; restore by title-bar drag | Minimized state or user's resulting rectangle is preserved |
+| Background tracked window closes while using another desktop | Cleanup does not steal foreground focus |
+| Initially maximized/background/cloaked Settings-like window | No automatic desktop creation |
+| Eligible foreground normal-to-maximized transition | One automatic move, unless native intent opts out |
+| Hide/show, activation, or identity change while a move is pending | Old automatic request cannot execute |
+| Manual desktop removal, missing original desktop, Explorer restart | Record recovery behavior; do not assume this draft fixes all recovery paths |
+| Single/multiple monitors, DPI changes, elevated windows, RDP | Record compatibility and possible conservative auto-detection misses |
+
+The stricter automatic policy intentionally prefers missed automatic moves
+over unsolicited moves. Explicit hotkey/mouse-hook toggles remain available.
+No process-name blacklist is used for Settings. Distinguish an actual Settings
+window moving from only a desktop/notification title saying Settings; the
+existing `Process.MainWindowTitle` naming path is not changed here.
+
+## Manual window probe
+
+```powershell
+dotnet run --project tools/WindowLifecycleProbe -c Release
+```
+
+Run MVD separately. The probe can hide to tray without destroying its HWND,
+really quit, hide for 200 ms/3 seconds, or minimize. It logs its own HWND,
+PID/TID, visible/iconic/cloak state to a temp file. It never creates or deletes
+desktops itself. The three-second hide may intentionally exercise cleanup.
+
+The draft retains the existing synchronous maximize/COM path, startup orphan
+recovery, and Explorer reinitialization logic. It is not a comprehensive fix
+for every UI/Shell hang or crash-recovery path. Keep the PR in draft until
+Windows builds and the relevant real-world scenarios have been verified.
