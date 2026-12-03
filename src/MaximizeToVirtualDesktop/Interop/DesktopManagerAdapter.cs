@@ -10,6 +10,7 @@ namespace MaximizeToVirtualDesktop.Interop;
 internal abstract class DesktopManagerAdapter : IDisposable
 {
     public abstract int GetCount();
+    public abstract void GetDesktops(out IObjectArray desktops);
     public abstract IVirtualDesktop GetCurrentDesktop();
     public abstract IVirtualDesktop CreateDesktop();
     public abstract void MoveViewToDesktop(IApplicationView view, IVirtualDesktop desktop);
@@ -103,6 +104,7 @@ internal abstract class DesktopManagerAdapter : IDisposable
         public Adapter24H2(IVirtualDesktopManagerInternal24H2 com) => _com = com;
 
         public override int GetCount() => _com!.GetCount();
+        public override void GetDesktops(out IObjectArray desktops) => _com!.GetDesktops(out desktops);
         public override IVirtualDesktop GetCurrentDesktop() => _com!.GetCurrentDesktop();
         public override IVirtualDesktop CreateDesktop() => _com!.CreateDesktop();
         public override void MoveViewToDesktop(IApplicationView view, IVirtualDesktop desktop)
@@ -132,6 +134,7 @@ internal abstract class DesktopManagerAdapter : IDisposable
         public AdapterPre24H2(IVirtualDesktopManagerInternalPre24H2 com) => _com = com;
 
         public override int GetCount() => _com!.GetCount();
+        public override void GetDesktops(out IObjectArray desktops) => _com!.GetDesktops(out desktops);
         public override IVirtualDesktop GetCurrentDesktop() => _com!.GetCurrentDesktop();
         public override IVirtualDesktop CreateDesktop() => _com!.CreateDesktop();
         public override void MoveViewToDesktop(IApplicationView view, IVirtualDesktop desktop)

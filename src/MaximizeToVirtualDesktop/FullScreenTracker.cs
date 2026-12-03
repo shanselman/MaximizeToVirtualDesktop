@@ -10,7 +10,8 @@ internal sealed record TrackingEntry(
     Guid TempDesktopId,
     IVirtualDesktop TempDesktop,
     string? ProcessName,
-    NativeMethods.WINDOWPLACEMENT OriginalPlacement);
+    NativeMethods.WINDOWPLACEMENT OriginalPlacement,
+    WindowIdentity Identity);
 
 /// <summary>
 /// Thread-safe tracker for windows we've sent to virtual desktops.
@@ -39,7 +40,7 @@ internal sealed class FullScreenTracker
         lock (_lock)
         {
             _entries[hwnd] = new TrackingEntry(hwnd, originalDesktopId, tempDesktopId,
-                tempDesktop, processName, originalPlacement);
+                tempDesktop, processName, originalPlacement, NativeMethods.ReadWindowIdentity(hwnd));
             Trace.WriteLine($"FullScreenTracker: Now tracking {hwnd} (total: {_entries.Count})");
         }
         PersistToDisk();
@@ -61,6 +62,18 @@ internal sealed class FullScreenTracker
         }
         PersistToDisk();
         return entry;
+    }
+
+    public bool TryUntrack(TrackingEntry expected)
+    {
+        lock (_lock)
+        {
+            if (!_entries.TryGetValue(expected.Hwnd, out var current)
+                || !ReferenceEquals(current, expected)) return false;
+            _entries.Remove(expected.Hwnd);
+        }
+        PersistToDisk();
+        return true;
     }
 
     /// <summary>
@@ -93,8 +106,9 @@ internal sealed class FullScreenTracker
     {
         lock (_lock)
         {
-            return _entries.Keys
-                .Where(hwnd => !NativeMethods.IsWindow(hwnd))
+            return _entries.Values
+                .Where(entry => !NativeMethods.MatchesWindow(entry.Identity))
+                .Select(entry => entry.Hwnd)
                 .ToList();
         }
     }

@@ -56,32 +56,40 @@ internal sealed class MaximizeButtonHook : IDisposable
             // Inverted mode: plain Click  → virtual desktop; Shift+Click → normal maximize
             bool triggerVirtualDesktop = _settings.InvertShiftClick ? !shiftHeld : shiftHeld;
 
-            if (triggerVirtualDesktop)
+            var hookStruct = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+            var hitWindow = NativeMethods.WindowFromPoint(hookStruct.pt);
+            if (hitWindow != IntPtr.Zero && IsClickOnMaximizeButton(hitWindow, hookStruct.pt))
             {
-                var hookStruct = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
-                var hwnd = NativeMethods.WindowFromPoint(hookStruct.pt);
-
-                if (hwnd != IntPtr.Zero && IsClickOnMaximizeButton(hwnd, hookStruct.pt))
+                var hwnd = GetTopLevelWindow(hitWindow);
+                var identity = NativeMethods.ReadWindowIdentity(hwnd);
+                if (identity.IsValid)
                 {
-                    // Find the top-level window (the click target might be a child)
-                    var topLevel = GetTopLevelWindow(hwnd);
-                    if (topLevel != IntPtr.Zero)
+                    if (!triggerVirtualDesktop)
                     {
-                        // Post to UI thread — COM calls cannot be made inside an input-synchronous hook
+                        var placement = NativeMethods.WINDOWPLACEMENT.Default;
+                        if (NativeMethods.GetWindowPlacement(hwnd, ref placement))
+                        {
+                            // Record before passing the click on: Shift may be released
+                            // by the time the application's WinEvents are delivered.
+                            _manager.NormalClicks.Remember(identity, hookStruct.time,
+                                placement.showCmd == NativeMethods.SW_MAXIMIZE);
+                        }
+                    }
+                    else if (!_syncControl.IsDisposed && _syncControl.IsHandleCreated)
+                    {
                         try
                         {
-                            if (!_syncControl.IsDisposed && _syncControl.IsHandleCreated)
+                            _syncControl.BeginInvoke(() =>
                             {
-                                _syncControl.BeginInvoke(() => _manager.Toggle(topLevel));
-                            }
+                                if (!_disposed && NativeMethods.MatchesWindow(identity))
+                                    _manager.Toggle(hwnd);
+                            });
+                            return (IntPtr)1; // Suppress only after successfully posting.
                         }
-                        catch (ObjectDisposedException)
+                        catch (InvalidOperationException)
                         {
-                            // App is shutting down
+                            // A closing control must not swallow an unhandled click.
                         }
-
-                        // Suppress the click
-                        return (IntPtr)1;
                     }
                 }
             }

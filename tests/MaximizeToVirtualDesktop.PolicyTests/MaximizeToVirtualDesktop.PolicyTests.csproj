@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/MaximizeToVirtualDesktop/NormalMaximizeIntent.cs" Link="NormalMaximizeIntent.cs" />
+    <Compile Include="../../src/MaximizeToVirtualDesktop/DesktopCleanupPolicy.cs" Link="DesktopCleanupPolicy.cs" />
+  </ItemGroup>
+</Project>

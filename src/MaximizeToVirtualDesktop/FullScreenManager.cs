@@ -13,16 +13,24 @@ internal sealed class FullScreenManager
     private readonly VirtualDesktopService _vds;
     private readonly FullScreenTracker _tracker;
     private readonly AppSettings _settings;
-    private readonly HashSet<IntPtr> _inFlight = new();
-    // Track temp desktop COM refs that have already been released to prevent double-release.
-    // Multiple tracked windows may share the same TempDesktop COM pointer.
-    private readonly HashSet<Guid> _releasedDesktops = new();
+    private readonly Func<long> _tickCount;
+    private bool _operationInProgress;
+    internal bool IsBusy => _operationInProgress;
+    internal NormalMaximizeIntent NormalClicks { get; } = new();
+    private enum CleanupReason { Restore, Hidden, Destroyed }
+    private sealed record CleanupRequest(TrackingEntry Entry, CleanupReason Reason)
+    {
+        public long RetryAt { get; set; }
+    }
+    private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
 
-    public FullScreenManager(VirtualDesktopService vds, FullScreenTracker tracker, AppSettings settings)
+    public FullScreenManager(VirtualDesktopService vds, FullScreenTracker tracker, AppSettings settings,
+        Func<long>? tickCount = null)
     {
         _vds = vds;
         _tracker = tracker;
         _settings = settings;
+        _tickCount = tickCount ?? (() => Environment.TickCount64);
     }
 
     /// <summary>
@@ -30,40 +38,37 @@ internal sealed class FullScreenManager
     /// </summary>
     public void Toggle(IntPtr hwnd)
     {
-        if (!NativeMethods.IsWindow(hwnd))
+        RunOperation(() =>
         {
-            Trace.WriteLine($"FullScreenManager: hwnd {hwnd} is not a valid window, ignoring.");
+            if (!NativeMethods.IsWindow(hwnd)) return;
+            if (NativeMethods.IsMoveSizeActive(NativeMethods.ReadWindowIdentity(hwnd))) return;
+            NormalClicks.Forget(hwnd);
+            if (_tracker.IsTracked(hwnd)) RestoreCore(hwnd);
+            else MaximizeToDesktopCore(hwnd);
+        });
+    }
+
+    private void RunOperation(Action action)
+    {
+        // COM can pump messages on the STA. Do not mutate desktop state reentrantly.
+        // WindowMonitor keeps observations pending while this guard is held.
+        if (_operationInProgress)
+        {
+            Trace.WriteLine("FullScreenManager: Ignoring reentrant desktop operation.");
             return;
         }
-
-        if (!_inFlight.Add(hwnd))
-        {
-            Trace.WriteLine($"FullScreenManager: hwnd {hwnd} already in-flight, ignoring.");
-            return;
-        }
-
-        try
-        {
-            if (_tracker.IsTracked(hwnd))
-            {
-                Restore(hwnd);
-            }
-            else
-            {
-                MaximizeToDesktop(hwnd);
-            }
-        }
-        finally
-        {
-            _inFlight.Remove(hwnd);
-        }
+        _operationInProgress = true;
+        try { action(); }
+        finally { _operationInProgress = false; }
     }
 
     /// <summary>
     /// Send a window to a new virtual desktop, maximized.
     /// Only the clicked window is moved; other windows from the same process are not affected.
     /// </summary>
-    public void MaximizeToDesktop(IntPtr hwnd)
+    public void MaximizeToDesktop(IntPtr hwnd) => RunOperation(() => MaximizeToDesktopCore(hwnd));
+
+    private void MaximizeToDesktopCore(IntPtr hwnd)
     {
         if (!NativeMethods.IsWindow(hwnd))
         {
@@ -73,8 +78,7 @@ internal sealed class FullScreenManager
 
         if (_tracker.IsTracked(hwnd))
         {
-            Trace.WriteLine($"FullScreenManager: hwnd {hwnd} already tracked, toggling to restore.");
-            Restore(hwnd);
+            Trace.WriteLine($"FullScreenManager: hwnd {hwnd} already tracked, ignoring duplicate maximize.");
             return;
         }
 
@@ -215,102 +219,100 @@ internal sealed class FullScreenManager
     /// Restore a tracked window: move it back to its original desktop, restore window state,
     /// switch back, and remove the temp desktop.
     /// </summary>
-    public void Restore(IntPtr hwnd)
+    public void Restore(IntPtr hwnd) => RunOperation(() => RestoreCore(hwnd));
+
+    private void RestoreCore(IntPtr hwnd) => RequestCleanup(hwnd, CleanupReason.Restore);
+
+    public void HandleWindowDestroyed(IntPtr hwnd)
+        => RunOperation(() => RequestCleanup(hwnd, CleanupReason.Destroyed));
+
+    public void HandleWindowHidden(IntPtr hwnd)
+        => RunOperation(() => RequestCleanup(hwnd, CleanupReason.Hidden));
+
+    internal bool IsHiddenCandidate(TrackingEntry entry)
+    {
+        if (!NativeMethods.MatchesWindow(entry.Identity)
+            || NativeMethods.IsWindowVisible(entry.Hwnd) || NativeMethods.IsIconic(entry.Hwnd)) return false;
+        bool cloakKnown = NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint cloak);
+        bool desktopConfirmed = _vds.GetDesktopIdForWindow(entry.Hwnd) == entry.TempDesktopId
+            || _vds.GetCurrentDesktopId() == entry.TempDesktopId;
+        return DesktopCleanupPolicy.IsHiddenCandidate(true,
+            NativeMethods.IsWindowVisible(entry.Hwnd), NativeMethods.IsIconic(entry.Hwnd),
+            cloakKnown, cloak, desktopConfirmed, NativeMethods.IsMoveSizeActive(entry.Identity));
+    }
+
+    internal void CancelHiddenCleanup(TrackingEntry entry)
+    {
+        if (_pendingCleanup.TryGetValue(entry.Hwnd, out var pending)
+            && pending.Reason == CleanupReason.Hidden && ReferenceEquals(pending.Entry, entry))
+            _pendingCleanup.Remove(entry.Hwnd);
+    }
+
+    private void RequestCleanup(IntPtr hwnd, CleanupReason reason)
     {
         var entry = _tracker.Get(hwnd);
-        if (entry == null)
+        if (entry == null) return;
+        if (!_pendingCleanup.TryGetValue(hwnd, out var request)
+            || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
         {
-            Trace.WriteLine($"FullScreenManager: hwnd {hwnd} not tracked, ignoring restore.");
+            request = new CleanupRequest(entry, reason);
+            _pendingCleanup[hwnd] = request;
+        }
+        if (request.RetryAt <= _tickCount()) TryCompleteCleanup(request);
+    }
+
+    private void TryCompleteCleanup(CleanupRequest request)
+    {
+        var entry = request.Entry;
+        if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
+        {
+            _pendingCleanup.Remove(entry.Hwnd);
+            return;
+        }
+        request.RetryAt = _tickCount() + 1000;
+        bool alive = NativeMethods.MatchesWindow(entry.Identity);
+        var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
+        if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
+            || (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground))
+            || (alive && NativeMethods.IsMoveSizeActive(entry.Identity))) return;
+        if (request.Reason == CleanupReason.Destroyed && alive) return;
+        if (request.Reason == CleanupReason.Hidden && alive && !IsHiddenCandidate(entry))
+        {
+            // A show, minimize, or cloak change cancels the old hide decision.
+            _pendingCleanup.Remove(entry.Hwnd);
             return;
         }
 
-        Trace.WriteLine($"FullScreenManager: Restoring window {hwnd} from temp desktop {entry.TempDesktopId}");
+        var currentBefore = _vds.GetCurrentDesktopId();
+        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId)) return;
 
-        // Untrack will be performed after successful restore
+        // Commit only after removal succeeded (or a successful enumeration found
+        // it already absent). Explorer restart may have invalidated this entry.
+        _pendingCleanup.Remove(entry.Hwnd);
+        if (!_tracker.TryUntrack(entry)) return;
+        try { Marshal.ReleaseComObject(entry.TempDesktop); }
+        catch (Exception ex) { Trace.WriteLine($"FullScreenManager: Release failed: {ex}"); }
 
-        var origDesktop = _vds.FindDesktop(entry.OriginalDesktopId);
-        try
+        if (request.Reason != CleanupReason.Restore
+            || !NativeMethods.MatchesWindow(entry.Identity)
+            || !NativeMethods.IsWindowVisible(entry.Hwnd) || NativeMethods.IsIconic(entry.Hwnd)) return;
+
+        // A drag-to-restore already has the user's new rectangle. Do not overwrite it.
+        var placement = NativeMethods.WINDOWPLACEMENT.Default;
+        if (NativeMethods.GetWindowPlacement(entry.Hwnd, ref placement)
+            && placement.showCmd == NativeMethods.SW_MAXIMIZE)
         {
-            // Restore window placement
-            if (NativeMethods.IsWindow(hwnd))
-            {
-                var placement = entry.OriginalPlacement;
-                NativeMethods.SetWindowPlacement(hwnd, ref placement);
-                // Ensure the window is shown in its normal (not maximized) state
-                NativeMethods.ShowWindow(hwnd, (int)NativeMethods.SW_SHOWNORMAL);
-            }
-
-            // Move window back to original desktop
-            if (origDesktop != null && NativeMethods.IsWindow(hwnd))
-            {
-                _vds.MoveWindowToDesktop(hwnd, origDesktop);
-            }
-
-            // Switch back to original desktop
-            if (origDesktop != null)
-            {
-                _vds.SwitchToDesktop(origDesktop);
-            }
-            else
-            {
-                Trace.WriteLine("FullScreenManager: Original desktop no longer exists, leaving window on current.");
-            }
+            placement = entry.OriginalPlacement;
+            placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+            if (!NativeMethods.SetWindowPlacement(entry.Hwnd, ref placement))
+                Trace.WriteLine("FullScreenManager: Desktop removed but placement restore failed.");
         }
-        finally
+        // Background cleanup must not move focus away from another desktop.
+        if (currentBefore == entry.TempDesktopId)
         {
-            if (origDesktop != null) Marshal.ReleaseComObject(origDesktop);
-        }
-
-        // Remove temp desktop and release its COM reference
-        if (_releasedDesktops.Add(entry.TempDesktopId))
-        {
-            _vds.RemoveDesktop(entry.TempDesktop);
-            Marshal.ReleaseComObject(entry.TempDesktop);
-        }
-      
-        _tracker.Untrack(hwnd);
-
-        // Set focus on the restored window
-        if (NativeMethods.IsWindow(hwnd))
-        {
-            NativeMethods.SetForegroundWindow(hwnd);
-        }
-
-        if (_settings.ShowSwitchPopup)
-        {
-            NotificationOverlay.ShowNotification("← Restored", entry.ProcessName ?? "", hwnd);
-        }
-        Trace.WriteLine($"FullScreenManager: Restored window to original desktop.");
-    }
-
-    /// <summary>
-    /// Called when a tracked window is destroyed (closed). Clean up its temp desktop.
-    /// </summary>
-    public void HandleWindowDestroyed(IntPtr hwnd)
-    {
-        var entry = _tracker.Untrack(hwnd);
-        if (entry == null) return;
-
-        Trace.WriteLine($"FullScreenManager: Tracked window {hwnd} destroyed.");
-
-        Trace.WriteLine($"FullScreenManager: Cleaning up temp desktop {entry.TempDesktopId}");
-
-        // Switch back to original desktop first
-        var origDesktop = _vds.FindDesktop(entry.OriginalDesktopId);
-        try
-        {
-            if (origDesktop != null) _vds.SwitchToDesktop(origDesktop);
-        }
-        finally
-        {
-            if (origDesktop != null) Marshal.ReleaseComObject(origDesktop);
-        }
-
-        // Remove the temp desktop and release its COM reference
-        if (_releasedDesktops.Add(entry.TempDesktopId))
-        {
-            _vds.RemoveDesktop(entry.TempDesktop);
-            Marshal.ReleaseComObject(entry.TempDesktop);
+            NativeMethods.SetForegroundWindow(entry.Hwnd);
+            if (_settings.ShowSwitchPopup)
+                NotificationOverlay.ShowNotification("← Restored", entry.ProcessName ?? "", entry.Hwnd);
         }
     }
 
@@ -340,17 +342,21 @@ internal sealed class FullScreenManager
     /// </summary>
     public void CleanupStaleEntries()
     {
-        var stale = _tracker.GetStaleHandles();
-        foreach (var hwnd in stale)
+        RunOperation(() =>
         {
-            HandleWindowDestroyed(hwnd);
-        }
+            foreach (var hwnd in _tracker.GetStaleHandles())
+                RequestCleanup(hwnd, CleanupReason.Destroyed);
+            foreach (var request in _pendingCleanup.Values.ToArray())
+                if (request.RetryAt <= _tickCount()) TryCompleteCleanup(request);
+        });
     }
 
     /// <summary>
     /// Toggle pin/unpin of a window to all virtual desktops.
     /// </summary>
-    public void PinToggle(IntPtr hwnd)
+    public void PinToggle(IntPtr hwnd) => RunOperation(() => PinToggleCore(hwnd));
+
+    private void PinToggleCore(IntPtr hwnd)
     {
         if (!NativeMethods.IsWindow(hwnd))
         {
