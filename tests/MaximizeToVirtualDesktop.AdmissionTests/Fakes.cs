@@ -51,12 +51,12 @@ namespace MaximizeToVirtualDesktop
         public NormalMaximizeIntent NormalClicks { get; } = new();
         public readonly List<IntPtr> Maximized = new(), Restored = new(), Destroyed = new();
         public void MaximizeToDesktop(IntPtr hwnd) => Maximized.Add(hwnd);
-        public void Restore(IntPtr hwnd) => Restored.Add(hwnd);
+        public void RestoreObserved(TrackingEntry entry) => Restored.Add(entry.Hwnd);
         public void HandleWindowDestroyed(IntPtr hwnd) => Destroyed.Add(hwnd);
         public void CancelHiddenCleanup(TrackingEntry entry) { }
-        public bool IsHiddenCandidate(TrackingEntry entry) => false;
+        public bool IsHiddenCandidate(TrackingEntry entry, ref Guid? currentDuringScan) => false;
         public void HandleWindowHidden(IntPtr hwnd) { }
-        public void CleanupStaleEntries() { }
+        public void RetryPendingCleanup(long scanStart) { }
     }
 }
 namespace MaximizeToVirtualDesktop.Interop

@@ -239,7 +239,7 @@ internal sealed class WindowMonitor : IDisposable
                 // A hide may change showCmd too. Keep it on the debounced hide path.
                 if (!NativeMethods.IsWindowVisible(window.Hwnd)) continue;
                 if (placement.showCmd != NativeMethods.SW_MAXIMIZE)
-                    _manager.Restore(window.Hwnd);
+                    _manager.RestoreObserved(pair.Value);
             }
 
             if (_automatic.Pending is { } pending)
@@ -258,22 +258,27 @@ internal sealed class WindowMonitor : IDisposable
                 else LogRejectedAutomaticSample(current);
             }
 
-            if (Environment.TickCount64 >= _nextLifecycleScan)
+            long scanStart = Environment.TickCount64;
+            if (scanStart >= _nextLifecycleScan)
             {
-                _nextLifecycleScan = Environment.TickCount64 + 1000;
+                _nextLifecycleScan = scanStart + IdleIntervalMs;
                 var entries = _tracker.GetAll();
                 _hidden.RetainOnly(entries.Select(e => e.Identity));
+                Guid? currentDuringScan = null;
                 foreach (var entry in entries)
                 {
                     if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry)) continue;
-                    bool candidate = _manager.IsHiddenCandidate(entry);
+                    if (!NativeMethods.MatchesWindow(entry.Identity))
+                    {
+                        _manager.HandleWindowDestroyed(entry.Hwnd);
+                        continue;
+                    }
+                    bool candidate = _manager.IsHiddenCandidate(entry, ref currentDuringScan);
                     if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry)) continue;
-                    if (_hidden.Observe(entry.Identity, entry.TempDesktopId,
-                        candidate, Environment.TickCount64))
+                    if (_hidden.Observe(entry.Identity, entry.TempDesktopId, candidate, Environment.TickCount64))
                         _manager.HandleWindowHidden(entry.Hwnd);
                 }
-                // Includes missed DESTROY events and failed cleanup of still-live windows.
-                _manager.CleanupStaleEntries();
+                _manager.RetryPendingCleanup(scanStart);
             }
 
             bool idle = _observations.Count == 0 && _pendingRestore.Count == 0

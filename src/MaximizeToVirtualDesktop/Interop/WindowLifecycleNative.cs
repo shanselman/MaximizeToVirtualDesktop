@@ -44,11 +44,14 @@ internal static partial class NativeMethods
     }
 
     internal static bool IsMoveSizeActive(WindowIdentity window)
+        => MatchesWindow(window) && IsMoveSizeActiveOnThread(window.ThreadId);
+
+    // Callers with a freshly read identity can query the input thread directly.
+    internal static bool IsMoveSizeActiveOnThread(uint threadId)
     {
-        if (!MatchesWindow(window)) return false;
         var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
         // Unknown input-loop state is not permission to switch/remove a desktop.
-        return !GetGUIThreadInfo(window.ThreadId, ref info)
+        return !GetGUIThreadInfo(threadId, ref info)
             || (info.flags & GUI_INMOVESIZE) != 0 || info.hwndMoveSize != IntPtr.Zero;
     }
 

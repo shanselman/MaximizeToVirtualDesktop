@@ -1,9 +1,15 @@
 // These tests execute the production manager/tracker with deterministic platform fakes.
 // They do not validate Win32 message ordering, Shell behavior, or COM ABI compatibility.
+global using Marshal = MaximizeToVirtualDesktop.FakeMarshal;
 using MaximizeToVirtualDesktop.Interop;
 
 namespace MaximizeToVirtualDesktop
 {
+    internal static class FakeMarshal
+    {
+        internal static int Releases;
+        public static int ReleaseComObject(object value) => ++Releases;
+    }
     internal sealed class AppSettings { public bool ShowSwitchPopup { get; set; } }
     internal static class NotificationOverlay
     {
@@ -13,21 +19,25 @@ namespace MaximizeToVirtualDesktop
     {
         internal sealed record PersistedEntry(Guid TempDesktopId, string? ProcessName, DateTime CreatedAt);
         public static List<PersistedEntry> Saved = new();
-        public static void Save(List<PersistedEntry> entries) => Saved = entries.ToList();
-        public static void Delete() => Saved.Clear();
+        public static int Saves;
+        public static void Save(List<PersistedEntry> entries) { Saves++; Saved = entries.ToList(); }
+        public static void Delete() { Saves = 0; Saved.Clear(); }
     }
     internal sealed class FakeDesktop(Guid id) : IVirtualDesktop { public Guid Id { get; } = id; }
 
     internal sealed class VirtualDesktopService
     {
         public Guid Current;
-        public bool RemoveSucceeds = true;
-        public int RemoveCalls, MoveCalls;
+        public bool RemoveSucceeds = true, MoveSucceeds = true, SwitchSucceeds = true;
+        public int RemoveCalls, MoveCalls, DesktopReads;
         public readonly HashSet<Guid> Desktops = new();
-        public Action? DuringRemove;
-        public Guid? GetCurrentDesktopId() => Current;
+        public Action? DuringRemove, DuringLookup;
+        public Guid? GetCurrentDesktopId() { DesktopReads++; return Current; }
         public Guid? GetDesktopIdForWindow(IntPtr hwnd)
-            => NativeMethods.Windows.TryGetValue(hwnd, out var w) ? w.Desktop : null;
+        {
+            DesktopReads++;
+            return NativeMethods.Windows.TryGetValue(hwnd, out var w) ? w.Desktop : null;
+        }
         public (IVirtualDesktop? desktop, Guid? id) CreateDesktop()
         {
             var id = Guid.NewGuid(); Desktops.Add(id); return (new FakeDesktop(id), id);
@@ -38,16 +48,23 @@ namespace MaximizeToVirtualDesktop
         public bool MoveWindowToDesktop(IntPtr hwnd, IVirtualDesktop desktop)
         {
             MoveCalls++;
-            if (!NativeMethods.Windows.TryGetValue(hwnd, out var w)) return false;
+            if (!MoveSucceeds || !NativeMethods.Windows.TryGetValue(hwnd, out var w)) return false;
             w.Desktop = ((FakeDesktop)desktop).Id;
             return true;
         }
         public bool SwitchToDesktop(IVirtualDesktop desktop)
-        { Current = ((FakeDesktop)desktop).Id; return true; }
-        public bool RemoveDesktop(IVirtualDesktop desktop)
-            => RemoveDesktop(((FakeDesktop)desktop).Id, Current);
-        public bool RemoveDesktop(Guid id, Guid preferred)
         {
+            if (!SwitchSucceeds) return false;
+            Current = ((FakeDesktop)desktop).Id;
+            return true;
+        }
+        public bool RemoveDesktop(IVirtualDesktop desktop)
+            => RemoveDesktop(((FakeDesktop)desktop).Id, Current, out _);
+        public bool RemoveDesktop(Guid id, Guid preferred, out Guid? currentBefore, Func<bool>? canRemove = null)
+        {
+            currentBefore = Current;
+            DuringLookup?.Invoke();
+            if (canRemove != null && !canRemove()) return false;
             RemoveCalls++;
             DuringRemove?.Invoke();
             if (!RemoveSucceeds) return false;
@@ -84,15 +101,21 @@ namespace MaximizeToVirtualDesktop.Interop
         public static readonly Dictionary<IntPtr, Window> Windows = new();
         public static int PlacementWrites, ShowCalls, ForegroundWrites;
         public static bool MouseDown;
+        public static IntPtr Foreground;
         public const int VK_LBUTTON = 1, SW_MAXIMIZE = 3;
         public const uint SW_SHOWNORMAL = 1;
         public struct WINDOWPLACEMENT
         {
-            public uint length, flags, showCmd;
+            public uint showCmd;
             public static WINDOWPLACEMENT Default => new();
         }
         public static void Reset()
-        { Windows.Clear(); PlacementWrites = ShowCalls = ForegroundWrites = 0; MouseDown = false; }
+        {
+            Windows.Clear();
+            PlacementWrites = ShowCalls = ForegroundWrites = FakeMarshal.Releases = 0;
+            MouseDown = false;
+            Foreground = 0;
+        }
         public static bool IsWindow(IntPtr hwnd) => Windows.ContainsKey(hwnd);
         public static WindowIdentity ReadWindowIdentity(IntPtr hwnd)
             => Windows.TryGetValue(hwnd, out var w)
@@ -101,8 +124,11 @@ namespace MaximizeToVirtualDesktop.Interop
             => window.IsValid && ReadWindowIdentity(window.Hwnd) == window;
         public static bool IsMoveSizeActive(WindowIdentity window)
             => Windows.TryGetValue(window.Hwnd, out var w) && w.Moving;
+        public static bool IsMoveSizeActiveOnThread(uint threadId)
+            => Windows.Values.Any(w => w.ThreadId == threadId && w.Moving);
         public static short GetAsyncKeyState(int key) => MouseDown ? unchecked((short)0x8000) : (short)0;
-        public static IntPtr GetForegroundWindow() => Windows.Keys.FirstOrDefault();
+        public static IntPtr GetForegroundWindow() => Foreground != 0 ? Foreground : Windows.Keys.FirstOrDefault();
+        public static bool IsForegroundRoot(IntPtr hwnd) => GetForegroundWindow() == hwnd;
         public static bool GetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement)
         {
             if (!Windows.TryGetValue(hwnd, out var w)) return false;
@@ -114,8 +140,13 @@ namespace MaximizeToVirtualDesktop.Interop
             if (!Windows.TryGetValue(hwnd, out var w)) return false;
             w.Placement = placement; return true;
         }
-        public static bool ShowWindow(IntPtr hwnd, int command) { ShowCalls++; return true; }
-        public static bool SetForegroundWindow(IntPtr hwnd) { ForegroundWrites++; return true; }
+        public static bool ShowWindow(IntPtr hwnd, int command)
+        {
+            ShowCalls++;
+            Windows[hwnd].Placement.showCmd = (uint)command;
+            return true;
+        }
+        public static bool SetForegroundWindow(IntPtr hwnd) { ForegroundWrites++; Foreground = hwnd; return true; }
         public static bool IsWindowVisible(IntPtr hwnd)
             => Windows.TryGetValue(hwnd, out var w) && w.Visible;
         public static bool IsIconic(IntPtr hwnd)
