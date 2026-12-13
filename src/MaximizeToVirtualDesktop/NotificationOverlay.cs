@@ -103,6 +103,11 @@ internal sealed class NotificationOverlay : Form
         ? "Segoe UI Variable Display"
         : "Segoe UI";
 
+    // Created once: the overlay is shown on every maximize/restore and repainted while
+    // visible, and GDI+ font creation is not free.
+    private static readonly Font TitleFont = new(FontFamily, 15f, FontStyle.Bold);
+    private static readonly Font SubtitleFont = new(FontFamily, 10.5f);
+
     private static bool IsFontInstalled(string name)
     {
         using var f = new Font(name, 10f);
@@ -114,9 +119,8 @@ internal sealed class NotificationOverlay : Form
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-
-        using var titleFont = new Font(FontFamily, 15f, FontStyle.Bold);
-        using var subtitleFont = new Font(FontFamily, 10.5f);
+        var titleFont = TitleFont;
+        var subtitleFont = SubtitleFont;
 
         var hasSubtitle = !string.IsNullOrEmpty(_subtitle);
         var maxTextWidth = Width - PaddingH * 2;
@@ -169,8 +173,8 @@ internal sealed class NotificationOverlay : Form
     private void FitToContent(string title, string subtitle)
     {
         using var g = CreateGraphics();
-        using var titleFont = new Font(FontFamily, 15f, FontStyle.Bold);
-        using var subtitleFont = new Font(FontFamily, 10.5f);
+        var titleFont = TitleFont;
+        var subtitleFont = SubtitleFont;
 
         var titleWidth = TextRenderer.MeasureText(g, title, titleFont).Width;
         var subtitleWidth = string.IsNullOrEmpty(subtitle)

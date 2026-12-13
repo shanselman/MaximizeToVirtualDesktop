@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using MaximizeToVirtualDesktop.Interop;
 
 namespace MaximizeToVirtualDesktop;
@@ -105,15 +106,11 @@ internal sealed class FullScreenManager
         }
 
         // 4. Name the desktop after the window title (or process name as fallback)
-        string? processName = null;
+        string? processName = GetWindowLabel(hwnd);
         try
         {
-            NativeMethods.GetWindowThreadProcessId(hwnd, out int processId);
-            using var process = Process.GetProcessById(processId);
-            processName = !string.IsNullOrWhiteSpace(process.MainWindowTitle)
-                ? process.MainWindowTitle
-                : process.ProcessName;
-            _vds.SetDesktopName(tempDesktop, $"[MVD] {processName}");
+            if (processName != null)
+                _vds.SetDesktopName(tempDesktop, $"[MVD] {processName}");
         }
         catch
         {
@@ -358,16 +355,7 @@ internal sealed class FullScreenManager
             return;
         }
 
-        string? processName = null;
-        try
-        {
-            NativeMethods.GetWindowThreadProcessId(hwnd, out int pid);
-            using var process = System.Diagnostics.Process.GetProcessById(pid);
-            processName = !string.IsNullOrWhiteSpace(process.MainWindowTitle)
-                ? process.MainWindowTitle
-                : process.ProcessName;
-        }
-        catch { }
+        string? processName = GetWindowLabel(hwnd);
 
         if (_vds.IsWindowPinned(hwnd))
         {
@@ -385,4 +373,35 @@ internal sealed class FullScreenManager
         }
     }
 
+    /// <summary>
+    /// Label for a window: its own caption, else its process name.
+    /// Process.MainWindowTitle enumerated every top-level window and took a full process
+    /// snapshot on each call, and it named the process's main window rather than the one
+    /// being moved. InternalGetWindowText reads the stored caption directly and never sends
+    /// WM_GETTEXT, so a hung application cannot block the UI thread here.
+    /// </summary>
+    private static string? GetWindowLabel(IntPtr hwnd)
+    {
+        try
+        {
+            var buffer = new StringBuilder(256);
+            int length = InternalGetWindowText(hwnd, buffer, buffer.Capacity);
+            if (length > 0)
+            {
+                var title = buffer.ToString(0, Math.Min(length, buffer.Length)).Trim();
+                if (title.Length > 0) return title;
+            }
+
+            NativeMethods.GetWindowThreadProcessId(hwnd, out int processId);
+            using var process = Process.GetProcessById(processId);
+            return process.ProcessName;
+        }
+        catch
+        {
+            return null; // Non-critical: the label is cosmetic.
+        }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int InternalGetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
 }
