@@ -9,13 +9,21 @@ internal readonly record struct WindowIdentity(IntPtr Hwnd, int ProcessId, uint 
 internal sealed class NormalMaximizeIntent
 {
     private const int PendingLifetimeMs = 2000;
-    private sealed record Intent(WindowIdentity Window, uint ClickTime, bool SawMaximized);
+    private readonly record struct Intent(WindowIdentity Window, uint ClickTime, bool SawMaximized);
     private readonly Dictionary<IntPtr, Intent> _intents = new();
+    private int _inFlight;
 
-    // Accessed only on the UI thread (the mouse hook thread posts Remember there).
+    // Only this count crosses threads. Keep invalidations ordered while a native
+    // click is in the UI queue but not yet present in the UI-owned dictionary.
+    internal void BeginPost() => Interlocked.Increment(ref _inFlight);
+    internal void EndPost() => Interlocked.Decrement(ref _inFlight);
+    internal bool MayHaveIntent(IntPtr hwnd)
+        => Volatile.Read(ref _inFlight) != 0 || HasIntent(hwnd);
+
+    // All dictionary access stays on the UI thread.
     public void Remember(WindowIdentity window, uint clickTime, bool alreadyMaximized)
     {
-        foreach (var pair in _intents.ToArray())
+        foreach (var pair in _intents)
         {
             if (!pair.Value.SawMaximized
                 && unchecked((int)(clickTime - pair.Value.ClickTime)) > PendingLifetimeMs)

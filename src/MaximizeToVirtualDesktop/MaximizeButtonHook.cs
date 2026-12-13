@@ -11,8 +11,8 @@ namespace MaximizeToVirtualDesktop;
 /// <remarks>
 /// The hook runs on a dedicated thread with its own message loop. Windows delivers every
 /// system-wide mouse event to the thread that installed a WH_MOUSE_LL hook and waits for it,
-/// so that thread must never block. The UI thread performs synchronous Explorer COM calls
-/// (create/switch/remove desktop) and short sleeps; hosting the hook there stalled the
+/// so the hook must never wait for desktop operations. The UI thread performs synchronous
+/// Explorer COM calls (create/switch/remove desktop). Hosting the hook there stalled the
 /// whole system's mouse input for as long as those calls took, and repeated timeouts make
 /// Windows silently remove the hook.
 /// </remarks>
@@ -96,73 +96,68 @@ internal sealed class MaximizeButtonHook : IDisposable
         }
     }
 
-    // Runs on the hook thread. Keep it short and never call into COM or the UI from here.
-    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    // Runs on the hook thread. Keep COM and synchronous UI work off this path.
+    private unsafe IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (!_disposed && nCode >= NativeMethods.HC_ACTION
-            && wParam == (IntPtr)NativeMethods.WM_LBUTTONDOWN)
+        if (!_disposed && nCode == NativeMethods.HC_ACTION
+            && wParam == (IntPtr)NativeMethods.WM_LBUTTONDOWN && lParam != IntPtr.Zero)
         {
             bool shiftHeld = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+            bool inverted = _settings.InvertShiftClick;
             // Normal mode:   Shift+Click  → virtual desktop
-            // Inverted mode: plain Click  → virtual desktop; Shift+Click → normal maximize
-            bool triggerVirtualDesktop = _settings.InvertShiftClick ? !shiftHeld : shiftHeld;
-            // A native-maximize intent only matters in inverted mode, where automatic
-            // admission would otherwise move a Shift+maximized window. In normal mode a
-            // plain click is never an automatic trigger, so skip the hit test entirely:
-            // it is a cross-process SendMessageTimeout and must not run on every click.
-            bool recordNativeIntent = !triggerVirtualDesktop && _settings.InvertShiftClick;
-
-            if (triggerVirtualDesktop || recordNativeIntent)
+            // Inverted mode: plain Click  → virtual desktop, Shift+Click → normal maximize
+            // Skip the cross-process hit test entirely for plain clicks in normal mode.
+            if (shiftHeld || inverted)
             {
-                var hookStruct = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                // WH_MOUSE_LL supplies a blittable structure valid for this callback.
+                // Copy it before the hit test. Only values may cross to the UI thread.
+                var hookStruct = *(NativeMethods.MSLLHOOKSTRUCT*)lParam;
                 var hitWindow = NativeMethods.WindowFromPoint(hookStruct.pt);
-                if (hitWindow != IntPtr.Zero && IsClickOnMaximizeButton(hitWindow, hookStruct.pt))
-                {
-                    var hwnd = GetTopLevelWindow(hitWindow);
-                    var identity = NativeMethods.ReadWindowIdentity(hwnd);
-                    if (identity.IsValid)
-                    {
-                        if (recordNativeIntent)
-                        {
-                            var placement = NativeMethods.WINDOWPLACEMENT.Default;
-                            if (NativeMethods.GetWindowPlacement(hwnd, ref placement))
-                            {
-                                // Record before passing the click on: Shift may be released
-                                // by the time the application's WinEvents are delivered.
-                                // NormalClicks is UI-thread state; this post is queued before
-                                // the application even receives the click, so it is processed
-                                // ahead of the WinEvents the click produces.
-                                bool alreadyMaximized = placement.showCmd == NativeMethods.SW_MAXIMIZE;
-                                TryPost(() => _manager.NormalClicks.Remember(identity,
-                                    hookStruct.time, alreadyMaximized));
-                            }
-                        }
-                        else if (TryPost(() =>
-                        {
-                            if (NativeMethods.MatchesWindow(identity))
-                                _manager.Toggle(hwnd);
-                        }))
-                        {
-                            return (IntPtr)1; // Suppress only after successfully posting.
-                        }
-                    }
-                }
+                if (hitWindow != IntPtr.Zero && IsClickOnMaximizeButton(hitWindow, hookStruct.pt)
+                    && PostMaximizeClick(hitWindow, hookStruct.time, native: inverted && shiftHeld))
+                    return (IntPtr)1;
             }
         }
 
         return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
     }
 
-    private bool TryPost(Action action)
+    // Keep captured state off the path for mouse movement and unrelated clicks.
+    // The native click always passes through, even when the UI post succeeds.
+    private bool PostMaximizeClick(IntPtr hitWindow, uint time, bool native)
     {
+        var hwnd = GetTopLevelWindow(hitWindow);
+        var identity = NativeMethods.ReadWindowIdentity(hwnd);
+        if (!identity.IsValid) return false;
+
+        bool alreadyMaximized = false;
+        if (native)
+        {
+            var placement = NativeMethods.WINDOWPLACEMENT.Default;
+            if (!NativeMethods.GetWindowPlacement(hwnd, ref placement)) return false;
+            alreadyMaximized = placement.showCmd == NativeMethods.SW_MAXIMIZE;
+        }
+
         if (_disposed || _syncControl.IsDisposed || !_syncControl.IsHandleCreated) return false;
+        if (native) _manager.NormalClicks.BeginPost();
         try
         {
-            _syncControl.BeginInvoke(() => { if (!_disposed) action(); });
-            return true;
+            // Queue intent before forwarding the click. Shift may change before the WinEvent.
+            _syncControl.BeginInvoke(() =>
+            {
+                try
+                {
+                    if (_disposed || !NativeMethods.MatchesWindow(identity)) return;
+                    if (native) _manager.NormalClicks.Remember(identity, time, alreadyMaximized);
+                    else _manager.Toggle(identity.Hwnd);
+                }
+                finally { if (native) _manager.NormalClicks.EndPost(); }
+            });
+            return !native; // Suppress only after posting a virtual-desktop toggle.
         }
         catch (InvalidOperationException)
         {
+            if (native) _manager.NormalClicks.EndPost();
             // A closing control must not swallow an unhandled click.
             return false;
         }

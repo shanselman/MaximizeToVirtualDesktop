@@ -33,6 +33,18 @@ var reused = window with { ProcessId = 201 };
 Check(!intent.Observe(reused, true, 101), "Different process does not inherit HWND intent");
 intent.Remember(window, 100, false);
 Check(!intent.Observe(window with { ThreadId = 301 }, true, 101), "Different thread does not inherit intent");
+intent.BeginPost();
+intent.BeginPost();
+intent.EndPost();
+Check(intent.MayHaveIntent(window.Hwnd), "An outstanding native click preserves event ordering");
+intent.EndPost();
+Check(!intent.MayHaveIntent(window.Hwnd), "The final pending post clears the fast-path guard");
+var alternate = window with { Hwnd = 101 };
+intent.Remember(window, 100, false);
+intent.Remember(alternate, 200, false);
+intent.Remember(window with { Hwnd = 102 }, 3000, false);
+Check(!intent.HasIntent(window.Hwnd) && !intent.HasIntent(alternate.Hwnd),
+    "One pass prunes multiple abandoned clicks");
 
 var hidden = new HiddenWindowPolicy();
 var desktop = Guid.NewGuid();
