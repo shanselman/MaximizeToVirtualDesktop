@@ -1,5 +1,6 @@
 using MaximizeToVirtualDesktop;
 using MaximizeToVirtualDesktop.Interop;
+using FormsTimer = System.Windows.Forms.Timer;
 
 int assertions = 0;
 void Check(bool value, string message)
@@ -289,15 +290,115 @@ catch (InvalidOperationException ex) when (ex.Message == "simulated interruption
 Check(TrackerPersistence.Saved.Count == 0, "A batch exception still flushes the last removal");
 
 f = new Fixture(tracked: false);
+f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+Check(f.Tracker.Count == 1 && FormsTimer.Running.Count == 0 && NativeMethods.ShowCalls == 0,
+    "A window already maximized after switching needs neither delay nor ShowWindow");
+
+f = new Fixture(tracked: false);
+f.Window.Elevated = true;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+Check(f.Tracker.Count == 1 && FormsTimer.Running.Count == 0 && NativeMethods.ShowCalls == 0,
+    "An elevated window is tracked without a delayed maximize");
+
+f = new Fixture(tracked: false);
+f.Manager.MaximizeToDesktop(f.Hwnd);
+var pending = f.Tracker.Get(f.Hwnd)!;
+var timer = FormsTimer.Running.Single();
+Check(TrackerPersistence.Saved.Single().TempDesktopId == pending.TempDesktopId
+    && timer.Interval == 250 && f.Manager.IsMaximizePending(pending) && !f.Manager.IsBusy && NativeMethods.ShowCalls == 0,
+    "Ownership is durable and the UI is available during the switch animation");
+f.Manager.RestoreObserved(pending);
+Check(f.Vds.RemoveCalls == 0, "A temporary normal placement is not a restore");
+f.Now += 250;
+timer.Fire();
+timer.Fire();
+Check(NativeMethods.ShowCalls == 1 && !f.Manager.IsMaximizePending(pending) && FormsTimer.Running.Count == 0,
+    "A pending maximize runs once and releases its timer");
+
+foreach (var (scenario, interrupt) in new (string, Action<Fixture>)[]
+{
+    ("showing another window", x => NativeMethods.Foreground = 2222),
+    ("switching away", x => x.Vds.Current = x.Other),
+    ("moving to another desktop", x => x.Window.Desktop = x.Other),
+    ("title-bar drag", x => x.Window.Moving = true),
+    ("moved window", x => x.Window.Placement.rcNormalPosition.Left++),
+    ("already maximized", x => x.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE),
+    ("minimized", x => x.Window.Minimized = true),
+    ("hidden", x => x.Window.Visible = false),
+    ("destroyed", x => NativeMethods.Windows.Remove(x.Hwnd)),
+    ("reused handle", x => x.Window.ProcessId++),
+    ("identity change in Shell call", x => x.Vds.DuringRead = () => x.Window.ThreadId++),
+    ("explicit restore", x => x.Manager.Restore(x.Hwnd)),
+    ("Restore All", x => x.Manager.RestoreAll()),
+    ("Explorer restart", x => x.Manager.ResetAfterExplorerRestart()),
+    ("expired switch", x => x.Now += 1000),
+    ("slow Shell call", x => x.Vds.DuringRead = () => x.Now += 1000),
+})
+{
+    f = new Fixture(tracked: false);
+    f.Manager.MaximizeToDesktop(f.Hwnd);
+    timer = FormsTimer.Running.Single();
+    interrupt(f);
+    int focusBeforeTick = NativeMethods.ForegroundWrites;
+    f.Now += 250;
+    timer.Fire();
+    Check(NativeMethods.ShowCalls == 0 && NativeMethods.ForegroundWrites == focusBeforeTick && FormsTimer.Running.Count == 0,
+        $"A delayed maximize cannot override {scenario}");
+}
+
+foreach (var (condition, change) in new (string, Action<Fixture, bool>)[]
+{
+    ("switch animation", (x, wait) => x.Window.Cloak = wait ? 2u : 0u),
+    ("held button", (x, wait) => NativeMethods.MouseDown = wait),
+    ("unknown active desktop", (x, wait) => x.Vds.CurrentUnavailable = wait),
+    ("unknown placement", (x, wait) => x.Window.PlacementUnavailable = wait),
+})
+{
+    f = new Fixture(tracked: false);
+    f.Manager.MaximizeToDesktop(f.Hwnd);
+    timer = FormsTimer.Running.Single();
+    change(f, true);
+    f.Now += 250;
+    timer.Fire();
+    Check(NativeMethods.ShowCalls == 0 && FormsTimer.Running.Count == 1, $"Defer during {condition}");
+    change(f, false);
+    f.Now += 250;
+    timer.Fire();
+    Check(NativeMethods.ShowCalls == 1 && FormsTimer.Running.Count == 0, $"Resume after {condition}");
+}
+
+f = new Fixture(tracked: false);
+f.Vds.DuringSwitch = () => f.Window.PlacementUnavailable = true;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+f.Window.PlacementUnavailable = false;
+f.Now += 250;
+FormsTimer.Running.Single().Fire();
+Check(NativeMethods.ShowCalls == 1, "A transient placement failure after switch can recover");
+
+f = new Fixture(tracked: false);
+f.Manager.MaximizeToDesktop(f.Hwnd);
+f.Window.Cloak = 2;
+timer = FormsTimer.Running.Single();
+int reads = f.Vds.DesktopReads;
+for (int tick = 0; tick < 4; tick++)
+{
+    f.Now += 250;
+    timer.Fire();
+}
+Check(NativeMethods.ShowCalls == 0 && FormsTimer.Running.Count == 0 && f.Vds.DesktopReads == reads,
+    "Persistent cloak expires after one second without querying the Shell");
+
+f = new Fixture(tracked: false);
 f.Vds.MoveSucceeds = false;
 f.Manager.MaximizeToDesktop(f.Hwnd);
-Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 1 && f.Vds.MoveCalls == 1,
+Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 1 && f.Vds.MoveCalls == 1 && FormsTimer.Running.Count == 0,
     "A failed move removes the empty desktop without a second move");
 f = new Fixture(tracked: false);
 f.Vds.SwitchSucceeds = false;
 f.Manager.MaximizeToDesktop(f.Hwnd);
 Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 1 && f.Vds.MoveCalls == 2
-    && f.Window.Desktop == f.Original,
+    && f.Window.Desktop == f.Original && FormsTimer.Running.Count == 0,
     "A failed switch moves the one window back and rolls the desktop back");
 
 Console.WriteLine($"PASS: {assertions} production manager/tracker assertions with platform fakes.");

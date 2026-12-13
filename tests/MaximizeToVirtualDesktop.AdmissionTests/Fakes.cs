@@ -77,6 +77,12 @@ namespace MaximizeToVirtualDesktop
         public readonly List<IntPtr> Hidden = new();
         public TrackingEntry? PendingHiddenCleanup { get; set; }
         public bool HasPendingCleanup => PendingHiddenCleanup != null;
+        public TrackingEntry? PendingMaximize { get; set; }
+        public bool IsMaximizePending(TrackingEntry entry) => ReferenceEquals(entry, PendingMaximize);
+        public void CancelMaximize(TrackingEntry entry)
+        {
+            if (IsMaximizePending(entry)) PendingMaximize = null;
+        }
         public int CleanupScans { get; private set; }
         public void MaximizeToDesktop(IntPtr hwnd) => Maximized.Add(hwnd);
         public void RestoreObserved(TrackingEntry entry) => Restored.Add(entry.Hwnd);

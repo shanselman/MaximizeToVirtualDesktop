@@ -110,6 +110,7 @@ internal sealed class WindowMonitor : IDisposable
             if (entry == null && !_automatic.IsBaselineWindow(hwnd)
                 && !_queuedBaselines.ContainsKey(hwnd)
                 && !_manager.NormalClicks.MayHaveIntent(hwnd)) return;
+            if (entry != null) _manager.CancelMaximize(entry);
             Post(new(this, type, hwnd) { Entry = entry });
             return;
         }
@@ -135,6 +136,17 @@ internal sealed class WindowMonitor : IDisposable
         if (!window.IsValid || window.ProcessId == Environment.ProcessId
             || (entry != null && window != entry.Identity)
             || !NativeMethods.IsTopLevelWindow(hwnd)) return;
+
+        // A drag, or a maximize followed immediately by a restore, supersedes
+        // the delayed ShowWindow even if the final normal bounds are unchanged.
+        if (entry != null && _manager.IsMaximizePending(entry))
+        {
+            var placement = NativeMethods.WINDOWPLACEMENT.Default;
+            if (type == NativeMethods.EVENT_SYSTEM_MOVESIZESTART
+                || (location && NativeMethods.GetWindowPlacement(hwnd, ref placement)
+                    && placement.showCmd == NativeMethods.SW_MAXIMIZE))
+                _manager.CancelMaximize(entry);
+        }
 
         // Only the latest placement is relevant to restore. Coalesce consecutive
         // tracked moves, never crossing a visibility/activation or admission event.
@@ -291,6 +303,14 @@ internal sealed class WindowMonitor : IDisposable
                 if (!_observations.Remove(window, out var observed)
                     || !ReferenceEquals(_tracker.Get(window.Hwnd), observed.Entry)
                     || !NativeMethods.MatchesWindow(window)) continue;
+
+                // A newly tracked window may still be waiting for its delayed
+                // maximize. Keep the observation and re-read the final placement.
+                if (observed.Entry != null && _manager.IsMaximizePending(observed.Entry))
+                {
+                    _observations.TryAdd(window, observed);
+                    continue;
+                }
 
                 var placement = NativeMethods.WINDOWPLACEMENT.Default;
                 if (!NativeMethods.GetWindowPlacement(window.Hwnd, ref placement)) continue;

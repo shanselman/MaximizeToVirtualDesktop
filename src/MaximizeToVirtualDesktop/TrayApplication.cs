@@ -195,7 +195,7 @@ internal sealed class TrayApplication : Form
 
             // Windows destroys all virtual desktops on Explorer restart —
             // our tracked COM refs are now stale and must be released.
-            _tracker.ClearAll();
+            _manager.ResetAfterExplorerRestart();
 
             if (_vds.Reinitialize() && !_comInitialized)
             {

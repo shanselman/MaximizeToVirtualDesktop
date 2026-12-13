@@ -24,6 +24,7 @@ internal sealed class FullScreenManager
     }
     private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
     internal bool HasPendingCleanup => _pendingCleanup.Count != 0;
+    private readonly Dictionary<IntPtr, (TrackingEntry Entry, System.Windows.Forms.Timer Timer)> _pendingMaximizes = new();
 
     public FullScreenManager(VirtualDesktopService vds, FullScreenTracker tracker, AppSettings settings,
         Func<long>? tickCount = null)
@@ -159,29 +160,108 @@ internal sealed class FullScreenManager
         _tracker.Track(entry);
         if (!NativeMethods.MatchesWindow(identity)) return;
 
-        // 8. Maximize the primary window — delay lets desktop switch animation finish first
-        bool elevated = NativeMethods.IsWindowElevated(hwnd);
-        if (elevated)
+        // 8. Only schedule a maximize if the window still needs one.
+        var placement = NativeMethods.WINDOWPLACEMENT.Default;
+        bool placementKnown = NativeMethods.GetWindowPlacement(hwnd, ref placement);
+        if (!placementKnown || placement.showCmd != NativeMethods.SW_MAXIMIZE)
         {
-            Trace.WriteLine("FullScreenManager: Window is elevated, cannot maximize via UIPI.");
-            if (_settings.ShowSwitchPopup)
+            if (NativeMethods.IsWindowElevated(hwnd))
             {
-                NotificationOverlay.ShowNotification("⚠ Elevated Window",
-                    "Press Win+↑ to maximize", hwnd);
+                Trace.WriteLine("FullScreenManager: Window is elevated, cannot maximize via UIPI.");
+                if (_settings.ShowSwitchPopup)
+                    NotificationOverlay.ShowNotification("⚠ Elevated Window", "Press Win+↑ to maximize", hwnd);
             }
+            else ScheduleMaximize(entry, (placementKnown ? placement : originalPlacement).rcNormalPosition);
         }
-        else
-        {
-            Thread.Sleep(250);
-            NativeMethods.ShowWindow(hwnd, NativeMethods.SW_MAXIMIZE);
-        }
-        NativeMethods.SetForegroundWindow(hwnd);
+        if (!NativeMethods.IsForegroundRoot(hwnd)) NativeMethods.SetForegroundWindow(hwnd);
 
         if (_settings.ShowSwitchPopup)
         {
             NotificationOverlay.ShowNotification("→ Virtual Desktop", processName ?? "", hwnd);
         }
         Trace.WriteLine($"FullScreenManager: Successfully moved window to desktop {tempDesktopId}");
+    }
+
+    internal bool IsMaximizePending(TrackingEntry entry)
+        => _pendingMaximizes.TryGetValue(entry.Hwnd, out var pending)
+            && ReferenceEquals(pending.Entry, entry);
+
+    private void ScheduleMaximize(TrackingEntry entry, NativeMethods.RECT before)
+    {
+        // Give the switch animation time to finish without sleeping on the STA.
+        // This also works if installing the WinEvent monitor failed.
+        var timer = new System.Windows.Forms.Timer { Interval = 250 };
+        long expires = _tickCount() + 1000;
+        _pendingMaximizes.Add(entry.Hwnd, (entry, timer));
+        timer.Tick += (_, _) =>
+        {
+            if (!IsMaximizePending(entry)) return;
+            if (_tickCount() > expires) { CancelMaximize(entry); return; }
+            if (_operationInProgress) return;
+            RunOperation(() =>
+            {
+                var result = TryCompleteMaximize(entry, before, expires);
+                if (result != MaximizeResult.Retry || _tickCount() >= expires)
+                    CancelMaximize(entry);
+            });
+        };
+        timer.Start();
+    }
+
+    private enum MaximizeResult { Done, Cancel, Retry }
+
+    private MaximizeResult TryCompleteMaximize(TrackingEntry entry, NativeMethods.RECT before, long expires)
+    {
+        var hwnd = entry.Hwnd;
+        if (!ReferenceEquals(_tracker.Get(hwnd), entry)
+            || !NativeMethods.MatchesWindow(entry.Identity)
+            || !NativeMethods.IsForegroundRoot(hwnd)
+            || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
+            return MaximizeResult.Cancel;
+        // DWM may still be animating the switch. Avoid calling the Shell while
+        // the window is cloaked, or while the initiating click is still held.
+        if (!NativeMethods.TryGetCloakFlags(hwnd, out var cloak) || cloak != 0
+            || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0)
+            return MaximizeResult.Retry;
+        if (_vds.GetCurrentDesktopId() is not { } active) return MaximizeResult.Retry;
+        if (active != entry.TempDesktopId) return MaximizeResult.Cancel;
+        if (_vds.GetDesktopIdForWindow(hwnd) is not { } desktop) return MaximizeResult.Retry;
+        if (desktop != entry.TempDesktopId) return MaximizeResult.Cancel;
+
+        // Shell queries can pump messages. Recheck ownership, input and placement
+        // after them. A delayed ShowWindow would activate a background window.
+        var current = NativeMethods.WINDOWPLACEMENT.Default;
+        if (!IsMaximizePending(entry) || !ReferenceEquals(_tracker.Get(hwnd), entry)
+            || !NativeMethods.MatchesWindow(entry.Identity)
+            || !NativeMethods.IsForegroundRoot(hwnd) || !NativeMethods.IsWindowVisible(hwnd)
+            || NativeMethods.IsIconic(hwnd)
+            || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
+            || NativeMethods.IsMoveSizeActiveOnThread(entry.Identity.ThreadId) || _tickCount() > expires)
+            return MaximizeResult.Cancel;
+        if (!NativeMethods.TryGetCloakFlags(hwnd, out cloak) || cloak != 0
+            || !NativeMethods.GetWindowPlacement(hwnd, ref current)) return MaximizeResult.Retry;
+        if (current.showCmd == NativeMethods.SW_MAXIMIZE) return MaximizeResult.Done;
+        var bounds = current.rcNormalPosition;
+        if (bounds.Left != before.Left || bounds.Top != before.Top
+            || bounds.Right != before.Right || bounds.Bottom != before.Bottom)
+            return MaximizeResult.Cancel;
+        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_MAXIMIZE);
+        return MaximizeResult.Done;
+    }
+
+    internal void CancelMaximize(TrackingEntry entry)
+    {
+        if (!IsMaximizePending(entry)) return;
+        _pendingMaximizes.Remove(entry.Hwnd, out var pending);
+        pending.Timer.Dispose();
+    }
+
+    internal void ResetAfterExplorerRestart()
+    {
+        foreach (var pending in _pendingMaximizes.Values) pending.Timer.Dispose();
+        _pendingMaximizes.Clear();
+        _pendingCleanup.Clear();
+        _tracker.ClearAll();
     }
 
     /// <summary>
@@ -196,7 +276,7 @@ internal sealed class FullScreenManager
     // from Toggle or Restore All must survive that change.
     internal void RestoreObserved(TrackingEntry entry)
     {
-        if (ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
+        if (ReferenceEquals(_tracker.Get(entry.Hwnd), entry) && !IsMaximizePending(entry))
             RunOperation(() => RequestCleanup(entry.Hwnd, CleanupReason.ObservedRestore));
     }
 
@@ -238,6 +318,7 @@ internal sealed class FullScreenManager
     {
         var entry = _tracker.Get(hwnd);
         if (entry == null) return;
+        if (reason == CleanupReason.Restore) CancelMaximize(entry);
         var request = _pendingCleanup.GetValueOrDefault(hwnd);
         if (request != null && ReferenceEquals(request.Entry, entry)
             && request.Reason == CleanupReason.Restore && reason == CleanupReason.ObservedRestore) return;
@@ -320,6 +401,7 @@ internal sealed class FullScreenManager
         // it already absent). Explorer restart may have invalidated this entry.
         _pendingCleanup.Remove(entry.Hwnd);
         if (!_tracker.TryUntrack(entry)) return;
+        CancelMaximize(entry);
         try { Marshal.ReleaseComObject(entry.TempDesktop); }
         catch (Exception ex) { Trace.WriteLine($"FullScreenManager: Release failed: {ex}"); }
 

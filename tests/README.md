@@ -36,8 +36,8 @@ dotnet run --project tests/MaximizeToVirtualDesktop.AdmissionTests -c Release
 | Suite | Scope | Not covered |
 |---|---|---|
 | PolicyTests | Native maximize intent, wrapping timestamps, hidden-window debounce, fallback policy | Win32/COM |
-| CleanupTests | Production manager/tracker with failures, retries, reentrancy, visibility changes, stale entries | Real Shell deletion/migration and COM references |
-| AdmissionTests | Production monitor and admission policy with fake WinEvents/UI queue | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
+| CleanupTests | Production manager and tracker, delayed maximize, cancellation, retries, reentrancy and batched persistence | Real Shell deletion, migration, timers, file I/O and COM references |
+| AdmissionTests | Production monitor and admission policy, fake event bursts, queued clicks and lifecycle deadlines | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
 
 A fake with a `cloaked` flag does not prove that the real DWM adapter works.
 Likewise, fake Shell migration is a model to review, not evidence of actual
@@ -58,6 +58,11 @@ application version, repetitions, and observed result.
 | Short hide/show or Shell cloaking | No destructive close interpretation |
 | Minimize to tray (window minimized, then hidden) | Temporary desktop is cleaned up like close-to-tray |
 | Drag/click continuously while a desktop is being created or removed | Mouse input never stalls (hook runs on its own thread) |
+| Move an already-maximized window with the hotkey | No extra maximize or forced 250 ms pause |
+| Move a normal window and immediately toggle again or select Restore All | The pending maximize cannot act on the restored window |
+| Switch focus or desktops, drag, hide, or minimize before the switch animation finishes | No late focus grab, forced maximize or overwritten user placement |
+| Move several windows and use Restore All | Each available original desktop receives its own window. The recovery file retains only unresolved desktops |
+| Switch to another desktop and generate frequent popup events | Unrelated popups do not postpone detection of a closed tracked window |
 | Minimize; restore by title-bar drag | Minimized state or user's resulting rectangle is preserved |
 | Background tracked window closes while using another desktop | Cleanup does not steal foreground focus |
 | Initially maximized/background/cloaked Settings-like window | No automatic desktop creation |
@@ -83,7 +88,8 @@ really quit, hide for 200 ms/3 seconds, or minimize. It logs its own HWND,
 PID/TID, visible/iconic/cloak state to a temp file. It never creates or deletes
 desktops itself. The three-second hide may intentionally exercise cleanup.
 
-The draft retains the existing synchronous maximize/COM path, startup orphan
-recovery, and Explorer reinitialization logic. It is not a comprehensive fix
-for every UI/Shell hang or crash-recovery path. Keep the PR in draft until
-Windows builds and the relevant real-world scenarios have been verified.
+The switch animation uses a UI timer for windows that still need maximizing.
+Shell calls remain synchronous, and a trigger click can still wait on a
+cross-process hit test. Compare input responsiveness on the same machine and
+Windows build, including a slow or unresponsive target application. Keep the
+PR in draft until Windows builds and real-world scenarios have been verified.

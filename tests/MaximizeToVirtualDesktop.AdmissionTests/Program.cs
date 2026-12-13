@@ -283,6 +283,29 @@ Scenario((ui, manager, tracker) =>
 Scenario((ui, manager, tracker) =>
 {
     NativeMethods.Windows[b.Hwnd] = Normal(b);
+    var entry = tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    manager.PendingMaximize = entry;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain(); Timer.FireAll();
+    Check(manager.Restored.Count == 0 && Timer.LastInterval == 100,
+        "An in-progress maximize defers the normal placement decision");
+    manager.PendingMaximize = null;
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    Timer.FireAll();
+    Check(manager.Restored.Count == 0 && Timer.LastInterval == 1000,
+        "The completed maximize cancels the deferred restore");
+    manager.PendingMaximize = entry;
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain(); Timer.FireAll();
+    manager.PendingMaximize = null;
+    Timer.FireAll();
+    Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }),
+        "Canceled maximize still cleans up a window that remains normal");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
     Timer.FireAll();
     int snapshots = NativeMethods.Snapshots;
     foreach (var kind in new[] { NativeMethods.EVENT_OBJECT_SHOW, NativeMethods.EVENT_OBJECT_HIDE,
@@ -425,4 +448,19 @@ Scenario((ui, manager, tracker) =>
     Ready(ui, b);
     Check(manager.Maximized.Count == 0, "Destroy invalidates a queued baseline before HWND reuse");
 });
+foreach (var start in new[] { NativeMethods.EVENT_SYSTEM_MOVESIZESTART, NativeMethods.EVENT_OBJECT_LOCATIONCHANGE })
+{
+    Scenario((ui, manager, tracker) =>
+    {
+        manager.PendingMaximize = tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+        NativeMethods.Windows[b.Hwnd] = start == NativeMethods.EVENT_SYSTEM_MOVESIZESTART ? Normal(b) : Max(b);
+        NativeMethods.Fire(start, b.Hwnd);
+        NativeMethods.Windows[b.Hwnd] = Normal(b);
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+        Check(manager.PendingMaximize == null, "Drag or a completed maximize supersedes the pending command");
+        ui.Drain(); Timer.FireAll();
+        Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }),
+            "A final normal placement after manual input reaches the restore path");
+    });
+}
 Console.WriteLine($"PASS: {assertions} admission assertions (fake platform; no Windows/COM integration).");

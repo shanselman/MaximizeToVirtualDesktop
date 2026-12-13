@@ -3,6 +3,20 @@
 global using Marshal = MaximizeToVirtualDesktop.FakeMarshal;
 using MaximizeToVirtualDesktop.Interop;
 
+namespace System.Windows.Forms
+{
+    internal sealed class Timer : IDisposable
+    {
+        internal static readonly List<Timer> Running = new();
+        internal int Interval { get; set; }
+        internal event EventHandler? Tick;
+        internal void Start() => Running.Add(this);
+        public void Dispose() => Running.Remove(this);
+        // Allow delivery of a tick queued before disposal.
+        internal void Fire() => Tick?.Invoke(this, EventArgs.Empty);
+    }
+}
+
 namespace MaximizeToVirtualDesktop
 {
     internal static class FakeMarshal
@@ -31,11 +45,13 @@ namespace MaximizeToVirtualDesktop
         public bool RemoveSucceeds = true, MoveSucceeds = true, SwitchSucceeds = true;
         public int RemoveCalls, MoveCalls, DesktopReads;
         public readonly HashSet<Guid> Desktops = new();
-        public Action? DuringRemove, DuringLookup;
-        public Guid? GetCurrentDesktopId() { DesktopReads++; return Current; }
+        public Action? DuringRemove, DuringLookup, DuringRead, DuringSwitch;
+        public bool CurrentUnavailable;
+        public Guid? GetCurrentDesktopId() { DesktopReads++; return CurrentUnavailable ? null : Current; }
         public Guid? GetDesktopIdForWindow(IntPtr hwnd)
         {
             DesktopReads++;
+            DuringRead?.Invoke();
             return NativeMethods.Windows.TryGetValue(hwnd, out var w) ? w.Desktop : null;
         }
         public (IVirtualDesktop? desktop, Guid? id) CreateDesktop()
@@ -56,6 +72,7 @@ namespace MaximizeToVirtualDesktop
         {
             if (!SwitchSucceeds) return false;
             Current = ((FakeDesktop)desktop).Id;
+            DuringSwitch?.Invoke();
             return true;
         }
         public bool RemoveDesktop(IVirtualDesktop desktop)
@@ -92,7 +109,7 @@ namespace MaximizeToVirtualDesktop.Interop
         {
             public int ProcessId = 100;
             public uint ThreadId = 200;
-            public bool Visible = true, Minimized, Moving;
+            public bool Visible = true, Minimized, Moving, Elevated, PlacementUnavailable;
             public bool CloakKnown = true;
             public uint Cloak;
             public Guid Desktop;
@@ -104,9 +121,11 @@ namespace MaximizeToVirtualDesktop.Interop
         public static IntPtr Foreground;
         public const int VK_LBUTTON = 1, SW_MAXIMIZE = 3;
         public const uint SW_SHOWNORMAL = 1;
+        public record struct RECT(int Left, int Top, int Right, int Bottom);
         public struct WINDOWPLACEMENT
         {
             public uint showCmd;
+            public RECT rcNormalPosition;
             public static WINDOWPLACEMENT Default => new();
         }
         public static void Reset()
@@ -115,6 +134,7 @@ namespace MaximizeToVirtualDesktop.Interop
             PlacementWrites = ShowCalls = ForegroundWrites = FakeMarshal.Releases = 0;
             MouseDown = false;
             Foreground = 0;
+            System.Windows.Forms.Timer.Running.Clear();
         }
         public static bool IsWindow(IntPtr hwnd) => Windows.ContainsKey(hwnd);
         public static WindowIdentity ReadWindowIdentity(IntPtr hwnd)
@@ -131,7 +151,7 @@ namespace MaximizeToVirtualDesktop.Interop
         public static bool IsForegroundRoot(IntPtr hwnd) => GetForegroundWindow() == hwnd;
         public static bool GetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement)
         {
-            if (!Windows.TryGetValue(hwnd, out var w)) return false;
+            if (!Windows.TryGetValue(hwnd, out var w) || w.PlacementUnavailable) return false;
             placement = w.Placement; return true;
         }
         public static bool SetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement)
@@ -157,7 +177,7 @@ namespace MaximizeToVirtualDesktop.Interop
             if (!Windows.TryGetValue(hwnd, out var w)) return false;
             flags = w.Cloak; return w.CloakKnown;
         }
-        public static bool IsWindowElevated(IntPtr hwnd) => false;
+        public static bool IsWindowElevated(IntPtr hwnd) => Windows[hwnd].Elevated;
         public static uint GetWindowThreadProcessId(IntPtr hwnd, out int pid)
         { var id = ReadWindowIdentity(hwnd); pid = id.ProcessId; return id.ThreadId; }
     }
