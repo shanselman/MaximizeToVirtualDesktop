@@ -79,7 +79,7 @@ namespace MaximizeToVirtualDesktop.Interop
         { public uint showCmd; public static WINDOWPLACEMENT Default => default; }
         internal static IntPtr SetWinEventHook(uint first, uint last, IntPtr module,
             WinEventProc proc, uint pid, uint tid, uint flags)
-        { var handle = (IntPtr)++_handle; Hooks[handle] = (first, last, proc); return handle; }
+        { var handle = (IntPtr)(++_handle); Hooks[handle] = (first, last, proc); return handle; }
         internal static bool UnhookWinEvent(IntPtr handle) => Hooks.Remove(handle);
         internal static void Fire(uint type, IntPtr hwnd)
         {

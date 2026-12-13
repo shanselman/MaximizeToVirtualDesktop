@@ -12,7 +12,7 @@ internal sealed class NormalMaximizeIntent
     private sealed record Intent(WindowIdentity Window, uint ClickTime, bool SawMaximized);
     private readonly Dictionary<IntPtr, Intent> _intents = new();
 
-    // Accessed only on the thread that installed the mouse and WinEvent hooks.
+    // Accessed only on the UI thread (the mouse hook thread posts Remember there).
     public void Remember(WindowIdentity window, uint clickTime, bool alreadyMaximized)
     {
         foreach (var pair in _intents.ToArray())

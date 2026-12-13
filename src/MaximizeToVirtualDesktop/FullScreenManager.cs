@@ -232,12 +232,12 @@ internal sealed class FullScreenManager
     internal bool IsHiddenCandidate(TrackingEntry entry)
     {
         if (!NativeMethods.MatchesWindow(entry.Identity)
-            || NativeMethods.IsWindowVisible(entry.Hwnd) || NativeMethods.IsIconic(entry.Hwnd)) return false;
+            || NativeMethods.IsWindowVisible(entry.Hwnd)) return false;
         bool cloakKnown = NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint cloak);
         bool desktopConfirmed = _vds.GetDesktopIdForWindow(entry.Hwnd) == entry.TempDesktopId
             || _vds.GetCurrentDesktopId() == entry.TempDesktopId;
         return DesktopCleanupPolicy.IsHiddenCandidate(true,
-            NativeMethods.IsWindowVisible(entry.Hwnd), NativeMethods.IsIconic(entry.Hwnd),
+            NativeMethods.IsWindowVisible(entry.Hwnd),
             cloakKnown, cloak, desktopConfirmed, NativeMethods.IsMoveSizeActive(entry.Identity));
     }
 

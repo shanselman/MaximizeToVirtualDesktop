@@ -29,6 +29,18 @@ Check(!f.Window.Visible && NativeMethods.ShowCalls == 0 && NativeMethods.Placeme
 Check(f.Vds.MoveCalls == 0 && f.Window.Desktop == f.Original, "Hidden cleanup uses the deletion fallback, not MoveView");
 
 f = new Fixture();
+f.Window.Visible = false; f.Window.Minimized = true;
+f.Manager.HandleWindowHidden(f.Hwnd);
+Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 1, "Minimize-to-tray (hidden + iconic) is cleaned up");
+Check(NativeMethods.ShowCalls == 0 && NativeMethods.PlacementWrites == 0,
+    "Minimize-to-tray cleanup never shows or repositions the window");
+
+f = new Fixture();
+f.Window.Minimized = true;
+f.Manager.HandleWindowHidden(f.Hwnd);
+Check(f.Tracker.Count == 1 && f.Vds.RemoveCalls == 0, "Ordinary (visible) minimize is not a close");
+
+f = new Fixture();
 f.Window.Visible = false; f.Vds.RemoveSucceeds = false;
 f.Manager.HandleWindowHidden(f.Hwnd);
 f.Window.Visible = true; f.Vds.RemoveSucceeds = true; f.Now += 1001;

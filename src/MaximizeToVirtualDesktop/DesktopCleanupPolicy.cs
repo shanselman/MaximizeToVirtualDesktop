@@ -2,9 +2,12 @@ namespace MaximizeToVirtualDesktop;
 
 internal static class DesktopCleanupPolicy
 {
-    public static bool IsHiddenCandidate(bool exists, bool visible, bool minimized,
+    // Minimized state is deliberately not an input: an ordinary minimized window is
+    // still visible (WS_VISIBLE), so !visible already excludes it. A window that is
+    // both minimized and hidden is the "minimize to tray" pattern and must count.
+    public static bool IsHiddenCandidate(bool exists, bool visible,
         bool cloakKnown, uint cloakFlags, bool desktopConfirmed, bool inputLoopActive)
-        => exists && !visible && !minimized && cloakKnown && cloakFlags == 0
+        => exists && !visible && cloakKnown && cloakFlags == 0
             && desktopConfirmed && !inputLoopActive;
 
     public static Guid? SelectFallback(IReadOnlyList<Guid> desktops, Guid target,

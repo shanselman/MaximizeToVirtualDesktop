@@ -6,11 +6,11 @@ Run them with `dotnet run`, not `dotnet test`.
 
 ## Preparation status
 
-The draft was prepared with AI assistance. Exact patch application/reversal,
-source hashes, whitespace, and linked source paths were checked on Linux.
-No .NET SDK or Windows runtime was available there: **C# compilation, these
-managed tests, PowerShell execution, and real Windows/Shell tests have not
-been run during preparation.** Expected outcomes below are not test results.
+The draft was prepared with AI assistance. On Linux with the .NET 10 SDK,
+the application and the probe compile (`-p:EnableWindowsTargeting=true`, no
+warnings) and all three managed suites pass. **PowerShell execution and real
+Windows/Shell tests have not been run.** Expected outcomes below are not test
+results.
 
 ## Build and run
 
@@ -56,6 +56,8 @@ application version, repetitions, and observed result.
 | Actual window destruction | Only the tracked temporary desktop is cleaned up |
 | Close to tray, reopen same HWND | Hidden state preserved; reopening is on a valid fallback desktop |
 | Short hide/show or Shell cloaking | No destructive close interpretation |
+| Minimize to tray (window minimized, then hidden) | Temporary desktop is cleaned up like close-to-tray |
+| Drag/click continuously while a desktop is being created or removed | Mouse input never stalls (hook runs on its own thread) |
 | Minimize; restore by title-bar drag | Minimized state or user's resulting rectangle is preserved |
 | Background tracked window closes while using another desktop | Cleanup does not steal foreground focus |
 | Initially maximized/background/cloaked Settings-like window | No automatic desktop creation |

@@ -46,21 +46,20 @@ Check(!hidden.Observe(window, desktop, true, 1700), "SHOW event cancels between 
 Check(!hidden.Observe(window, Guid.NewGuid(), true, 2500), "Retracking resets debounce");
 hidden.RetainOnly(Array.Empty<WindowIdentity>());
 Check(!hidden.Observe(window, desktop, true, 5000), "Untracking prunes debounce state");
-Check(DesktopCleanupPolicy.IsHiddenCandidate(true, false, false, true, 0, true, false),
+Check(DesktopCleanupPolicy.IsHiddenCandidate(true, false, true, 0, true, false),
     "Confirmed hidden, uncloaked window is a candidate");
-for (int bits = 0; bits < 128; bits++)
+for (int bits = 0; bits < 64; bits++)
 {
     bool exists = (bits & 1) != 0, visible = (bits & 2) != 0;
-    bool minimized = (bits & 4) != 0, known = (bits & 8) != 0;
-    bool cloaked = (bits & 16) != 0, confirmed = (bits & 32) != 0;
-    bool moving = (bits & 64) != 0;
-    bool result = DesktopCleanupPolicy.IsHiddenCandidate(exists, visible, minimized,
+    bool known = (bits & 4) != 0, cloaked = (bits & 8) != 0;
+    bool confirmed = (bits & 16) != 0, moving = (bits & 32) != 0;
+    bool result = DesktopCleanupPolicy.IsHiddenCandidate(exists, visible,
         known, cloaked ? 2u : 0u, confirmed, moving);
-    Check(result == (exists && !visible && !minimized && known && !cloaked && confirmed && !moving),
+    Check(result == (exists && !visible && known && !cloaked && confirmed && !moving),
         $"Hidden candidate truth table {bits}");
 }
 foreach (uint flags in new uint[] { 1, 2, 3, 4, 7, uint.MaxValue })
-    Check(!DesktopCleanupPolicy.IsHiddenCandidate(true, false, false, true, flags, true, false),
+    Check(!DesktopCleanupPolicy.IsHiddenCandidate(true, false, true, flags, true, false),
         $"Cloak flags {flags} do not imply a close");
 var original = Guid.NewGuid();
 var current = Guid.NewGuid();
