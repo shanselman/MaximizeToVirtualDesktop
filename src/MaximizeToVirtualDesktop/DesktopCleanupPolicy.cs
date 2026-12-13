@@ -28,6 +28,7 @@ internal sealed class HiddenWindowPolicy
 {
     public const int StableHiddenMs = 750;
     private readonly Dictionary<WindowIdentity, (Guid Desktop, long Since)> _since = new();
+    internal bool HasCandidates => _since.Count != 0;
 
     public bool Observe(WindowIdentity window, Guid desktop, bool candidate, long now)
     {
@@ -48,8 +49,9 @@ internal sealed class HiddenWindowPolicy
 
     public void RetainOnly(IEnumerable<WindowIdentity> windows)
     {
+        if (_since.Count == 0) return;
         var live = windows.ToHashSet();
-        foreach (var key in _since.Keys.ToArray())
+        foreach (var key in _since.Keys)
             if (!live.Contains(key)) _since.Remove(key);
     }
 }

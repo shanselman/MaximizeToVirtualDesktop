@@ -58,6 +58,10 @@ Check(!hidden.Observe(window, desktop, true, 1700), "SHOW event cancels between 
 Check(!hidden.Observe(window, Guid.NewGuid(), true, 2500), "Retracking resets debounce");
 hidden.RetainOnly(Array.Empty<WindowIdentity>());
 Check(!hidden.Observe(window, desktop, true, 5000), "Untracking prunes debounce state");
+hidden.Observe(alternate, desktop, true, 5000);
+hidden.RetainOnly(new[] { alternate });
+Check(hidden.Observe(alternate, desktop, true, 5900) && !hidden.Observe(window, desktop, true, 5900),
+    "Pruning preserves the surviving window's elapsed hidden time");
 Check(DesktopCleanupPolicy.IsHiddenCandidate(true, false, true, 0, true, false),
     "Confirmed hidden, uncloaked window is a candidate");
 for (int bits = 0; bits < 64; bits++)

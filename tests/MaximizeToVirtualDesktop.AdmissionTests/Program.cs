@@ -1,5 +1,6 @@
 using MaximizeToVirtualDesktop;
 using MaximizeToVirtualDesktop.Interop;
+using Timer = System.Windows.Forms.Timer;
 
 int assertions = 0;
 void Check(bool condition, string name)
@@ -73,6 +74,7 @@ Check(!p.TryTake(Max(a), false, false, 11200, out _), "New explicit/native inten
 // Production WindowMonitor integration through fake WinEvents and UI queue.
 void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool initialMaximized = false)
 {
+    TestEnvironment.TickCount64 = 10_000;
     NativeMethods.Reset();
     NativeMethods.Windows[a.Hwnd] = initialMaximized ? Max(a) : Normal(a);
     NativeMethods.Foreground = a.Hwnd;
@@ -87,7 +89,17 @@ void Ready(Control ui, WindowIdentity window)
 {
     NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_MOVESIZEEND, window.Hwnd);
     ui.Drain();
-    System.Windows.Forms.Timer.FireAll();
+    Timer.FireAll();
+}
+void QueueNativeClick(Control ui, FullScreenManager manager, WindowIdentity window, bool maximized)
+{
+    var time = (uint)Environment.TickCount64;
+    manager.NormalClicks.BeginPost();
+    ui.BeginInvoke(() =>
+    {
+        manager.NormalClicks.EndPost();
+        manager.NormalClicks.Remember(window, time, maximized);
+    });
 }
 Scenario((ui, manager, tracker) =>
 {
@@ -175,11 +187,51 @@ Scenario((ui, manager, tracker) =>
     NativeMethods.Windows[b.Hwnd] = Normal(b);
     tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
-    ui.Drain(); System.Windows.Forms.Timer.FireAll();
+    ui.Drain(); Timer.FireAll();
     Check(manager.Restored.Contains(b.Hwnd), "Tracked background restore is not blocked by admission filter");
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_DESTROY, b.Hwnd);
-    ui.Drain(); System.Windows.Forms.Timer.FireAll();
+    ui.Drain(); Timer.FireAll();
     Check(manager.Destroyed.Contains(b.Hwnd), "Tracked background destruction remains handled");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var hidden = Max(b) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.Windows[b.Hwnd] = hidden;
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    Timer.FireAll();
+    Check(manager.Hidden.Count == 0, "The first hidden sample starts the debounce");
+
+    // Both events happen between lifecycle scans while the same HWND remains hidden.
+    TestEnvironment.TickCount64 += 100;
+    NativeMethods.Windows[b.Hwnd] = hidden with { Reason = "cloaked:0x2" };
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_CLOAKED, b.Hwnd);
+    TestEnvironment.TickCount64 += 850;
+    NativeMethods.Windows[b.Hwnd] = hidden;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_UNCLOAKED, b.Hwnd);
+    ui.Drain();
+    TestEnvironment.TickCount64 += 50;
+    Timer.FireAll();
+    Check(manager.Hidden.Count == 0, "Cloaking interrupted the previous hidden interval");
+    TestEnvironment.TickCount64 += 1000;
+    Timer.FireAll();
+    Check(manager.Hidden.SequenceEqual(new[] { b.Hwnd }), "Sustained hiding after uncloak still triggers cleanup");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var entry = new TrackingEntry(b, Guid.NewGuid());
+    tracker.Entries[b.Hwnd] = entry;
+    manager.PendingHiddenCleanup = entry; // A previous removal failed and is due for retry.
+    NativeMethods.LeftDown = true;
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_SHOW, b.Hwnd);
+    NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_HIDE, b.Hwnd);
+    ui.Drain();
+    Timer.FireAll(); // Reconcile is blocked by the pressed mouse button.
+    Check(manager.PendingHiddenCleanup is null, "SHOW/HIDE cancels the old retry even during input");
+    NativeMethods.LeftDown = false;
+    manager.RetryPendingCleanup(Environment.TickCount64); // Tray timer before the next monitor tick.
+    Check(manager.Hidden.Count == 0, "Independent cleanup cannot reuse the previous hidden interval");
 });
 Scenario((ui, manager, tracker) =>
 {
@@ -192,16 +244,185 @@ Scenario((ui, manager, tracker) =>
 });
 Scenario((ui, manager, tracker) =>
 {
-    System.Windows.Forms.Timer.FireAll();
-    Check(System.Windows.Forms.Timer.LastInterval == 1000, "Idle monitor backs off to the lifecycle cadence");
+    Timer.FireAll();
+    Check(Timer.LastInterval == 1000, "Idle monitor backs off to the lifecycle cadence");
     NativeMethods.Windows[a.Hwnd] = Max(a);
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
-    Check(System.Windows.Forms.Timer.LastInterval == 100, "New work restores the fast cadence");
-    ui.Drain(); System.Windows.Forms.Timer.FireAll();
-    Check(System.Windows.Forms.Timer.LastInterval == 100 && manager.Maximized.Count == 0,
+    Check(Timer.LastInterval == 100, "New work restores the fast cadence");
+    ui.Drain(); Timer.FireAll();
+    Check(Timer.LastInterval == 100 && manager.Maximized.Count == 0,
         "A not-yet-due admission keeps the fast cadence");
     Ready(ui, a);
-    Check(manager.Maximized.Count == 1 && System.Windows.Forms.Timer.LastInterval == 1000,
+    Check(manager.Maximized.Count == 1 && Timer.LastInterval == 1000,
         "Completed work returns to the idle cadence");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var entry = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    tracker.Entries[b.Hwnd] = entry;
+    int snapshots = NativeMethods.Snapshots;
+    for (int i = 0; i < 100; i++)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    Check(ui.Pending == 1 && NativeMethods.Snapshots == snapshots,
+        "A tracked move burst uses one post and no eligibility snapshots");
+    tracker.Entries[b.Hwnd] = entry with { TempDesktopId = Guid.NewGuid() };
+    ui.Drain(); Timer.FireAll();
+    Check(manager.Restored.Count == 0, "Queued movement cannot restore a replacement tracking entry");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain();
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    Timer.FireAll();
+    Check(manager.Restored.Count == 0, "Reconcile cannot restore an entry replaced after UI delivery");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    Timer.FireAll();
+    int snapshots = NativeMethods.Snapshots;
+    foreach (var kind in new[] { NativeMethods.EVENT_OBJECT_SHOW, NativeMethods.EVENT_OBJECT_HIDE,
+        NativeMethods.EVENT_OBJECT_CLOAKED, NativeMethods.EVENT_OBJECT_UNCLOAKED })
+        NativeMethods.Fire(kind, b.Hwnd);
+    Check(ui.Pending == 0 && Timer.LastInterval == 1000 && NativeMethods.Snapshots == snapshots,
+        "Unrelated visibility events do not wake the monitor or require admission snapshots");
+    NativeMethods.Foreground = b.Hwnd;
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_FOREGROUND, b.Hwnd);
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    NativeMethods.Foreground = a.Hwnd;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_HIDE, b.Hwnd);
+    NativeMethods.Foreground = b.Hwnd;
+    Ready(ui, b);
+    Check(manager.Maximized.Count == 0,
+        "Background hide invalidates an earlier foreground transition waiting in the UI queue");
+});
+Scenario((ui, manager, tracker) =>
+{
+    int reads = NativeMethods.ForegroundReads;
+    Timer.FireAll();
+    TestEnvironment.TickCount64 += 1000;
+    Timer.FireAll();
+    Check(NativeMethods.ForegroundReads == reads && manager.CleanupScans == 0,
+        "An empty monitor avoids input queries and cleanup scans");
+    manager.PendingHiddenCleanup = new TrackingEntry(b, Guid.NewGuid());
+    TestEnvironment.TickCount64 += 1000;
+    Timer.FireAll();
+    Check(manager.CleanupScans == 1, "Pending cleanup is processed after the tracker is cleared");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    Timer.FireAll();
+    long due = Timer.NextTick;
+    TestEnvironment.TickCount64 += 850;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain();
+    Check(Timer.NextTick == due - 50, "A tracked move at 850ms brings the next tick forward");
+    TestEnvironment.TickCount64 += 100;
+    Timer.FireAll();
+    Check(manager.CleanupScans == 1 && Timer.NextTick == due,
+        "Finishing work at 950ms preserves the original 1000ms scan deadline");
+    TestEnvironment.TickCount64 += 20;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain();
+    Check(Timer.NextTick == due, "New work cannot postpone an earlier scheduled scan");
+    TestEnvironment.TickCount64 = due;
+    NativeMethods.Windows.Remove(b.Hwnd);
+    Timer.FireAll();
+    Check(manager.CleanupScans == 2 && manager.Destroyed.SequenceEqual(new[] { b.Hwnd }),
+        "On-time lifecycle scan handles a missed destroy event");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_DESTROY, b.Hwnd);
+    Check(ui.Pending == 0, "Unrelated destruction needs no UI work");
+    QueueNativeClick(ui, manager, b, false);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_DESTROY, b.Hwnd);
+    ui.Drain();
+    Check(!manager.NormalClicks.HasIntent(b.Hwnd),
+        "Destroy clears a native click still waiting in the UI queue");
+    int snapshots = NativeMethods.Snapshots;
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_MOVESIZEEND, b.Hwnd);
+    ui.Drain();
+    Check(NativeMethods.Snapshots == snapshots, "Move/size end needs no eligibility snapshot");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    TestEnvironment.TickCount64 += 1;
+    QueueNativeClick(ui, manager, b, true);
+    TestEnvironment.TickCount64 += 1;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain(); Timer.FireAll();
+    Check(!manager.NormalClicks.HasIntent(b.Hwnd),
+        "A coalesced tracked burst retains the latest event time for native intents");
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_HIDE, b.Hwnd);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    Check(ui.Pending == 3, "Coalescing never crosses a visibility transition");
+});
+Scenario((ui, manager, tracker) =>
+{
+    Timer.FireAll();
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    manager.IsBusy = true;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    TestEnvironment.TickCount64 += 100;
+    Timer.FireAll(); // COM pumped a timer tick before the posted callback.
+    ui.Drain();
+    Check(manager.Restored.Count == 0 && Timer.LastInterval == 100,
+        "UI delivery during a busy operation retains the active timer");
+    manager.IsBusy = false;
+    TestEnvironment.TickCount64 += 100;
+    Timer.FireAll();
+    Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }),
+        "Deferred restore runs on the next idle tick");
+});
+Scenario((ui, manager, tracker) =>
+{
+    Timer.FireAll();
+    int before = NativeMethods.Snapshots;
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(NativeMethods.Snapshots == before + 100 && ui.Pending == 0 && Timer.LastInterval == 1000,
+        "Repeated eligible normal samples do not wake the UI or lose transition checks");
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 2, "A queued maximize must still be followed by the first normal state");
+    Ready(ui, a);
+    Check(manager.Maximized.Count == 0, "The queued restore canceled the preceding maximize");
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Ready(ui, a);
+    Check(manager.Maximized.SequenceEqual(new[] { a.Hwnd }), "A fresh transition is accepted after coalescing");
+});
+Scenario((ui, manager, tracker) =>
+{
+    QueueNativeClick(ui, manager, a, true);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    ui.Drain();
+    Check(!manager.NormalClicks.MayHaveIntent(a.Hwnd),
+        "A normal observation clears an earlier native restore that is still queued");
+    NativeMethods.Foreground = b.Hwnd;
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_FOREGROUND, b.Hwnd);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_DESTROY, b.Hwnd);
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    Ready(ui, b);
+    Check(manager.Maximized.Count == 0, "Destroy invalidates a queued baseline before HWND reuse");
 });
 Console.WriteLine($"PASS: {assertions} admission assertions (fake platform; no Windows/COM integration).");

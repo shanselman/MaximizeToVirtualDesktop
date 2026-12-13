@@ -23,14 +23,26 @@ internal sealed class WindowMonitor : IDisposable
     private bool _reconciling;
     private long _nextLifecycleScan;
     private readonly HiddenWindowPolicy _hidden = new();
-    private readonly Dictionary<IntPtr, TrackingEntry> _hideInvalidations = new();
 
-    private readonly record struct Observation(WindowIdentity Window, uint Time,
-        bool Trigger, bool DuringOperation);
-    private readonly Dictionary<WindowIdentity, Observation> _observations = new();
+    // Allocate only for events that need UI delivery. A single delegate carries
+    // the callback-time sample through BeginInvoke, in order with native clicks.
+    private sealed class PostedEvent(WindowMonitor monitor, uint type, IntPtr hwnd)
+    {
+        public readonly uint Type = type;
+        public readonly IntPtr Hwnd = hwnd;
+        public WindowIdentity Window { get; init; }
+        public TrackingEntry? Entry { get; init; }
+        public AutomaticMaximizeSnapshot Sample { get; init; }
+        public bool Trigger { get; init; }
+        public uint Time { get; set; }
+        public void Deliver() => monitor.Deliver(this);
+    }
+
+    private PostedEvent? _lastPosted;
+    private readonly Dictionary<IntPtr, PostedEvent> _queuedBaselines = new();
+    private readonly Dictionary<WindowIdentity, PostedEvent> _observations = new();
     private readonly AutomaticMaximizePolicy _automatic = new();
     private long _nextAdmissionLog;
-    private readonly Dictionary<WindowIdentity, TrackingEntry> _pendingRestore = new();
     private readonly Dictionary<IntPtr, TrackingEntry> _destroyed = new();
 
     public WindowMonitor(FullScreenManager manager, FullScreenTracker tracker,
@@ -82,119 +94,191 @@ internal sealed class WindowMonitor : IDisposable
         if (_disposed || idObject != NativeMethods.OBJID_WINDOW || idChild != 0
             || (hwnd == IntPtr.Zero && type != NativeMethods.EVENT_SYSTEM_FOREGROUND)) return;
 
-        // Every foreground transition starts a new observation epoch, even when
-        // focus goes to MVD, the shell, or a window that is otherwise ineligible.
         if (type == NativeMethods.EVENT_SYSTEM_FOREGROUND)
         {
-            var activation = NativeMethods.ReadAutomaticMaximizeSnapshot(
-                NativeMethods.ReadWindowIdentity(hwnd));
-            Post(() => _automatic.Seed(activation));
-            return;
-        }
-
-        if (type == NativeMethods.EVENT_OBJECT_DESTROY)
-        {
-            var entry = _tracker.Get(hwnd);
-            Post(() =>
+            // Every activation starts a new epoch, including ineligible windows.
+            Post(new(this, type, hwnd)
             {
-                _manager.NormalClicks.Forget(hwnd);
-                _automatic.Forget(hwnd);
-                if (entry != null && ReferenceEquals(_tracker.Get(hwnd), entry))
-                    _destroyed[hwnd] = entry;
+                Sample = NativeMethods.ReadAutomaticMaximizeSnapshot(NativeMethods.ReadWindowIdentity(hwnd)),
             });
             return;
         }
 
-        // LOCATIONCHANGE fires for every move/resize of every window in the session.
-        // Most of it cannot matter: the window is not tracked, has no recorded native
-        // click, is not the admission baseline, and is not foreground (so the snapshot
-        // below would only report it ineligible, and forgetting a non-baseline window is
-        // a no-op). Drop it before the snapshot (~15 Win32/DWM calls) and the UI post.
-        if (type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
-            && !_tracker.IsTracked(hwnd)
-            && !_manager.NormalClicks.HasIntent(hwnd)
-            && !_automatic.IsBaselineWindow(hwnd)
-            && !NativeMethods.IsForegroundRoot(hwnd)) return;
+        var entry = _tracker.Get(hwnd);
+        if (type == NativeMethods.EVENT_OBJECT_DESTROY)
+        {
+            if (entry == null && !_automatic.IsBaselineWindow(hwnd)
+                && !_queuedBaselines.ContainsKey(hwnd)
+                && !_manager.NormalClicks.MayHaveIntent(hwnd)) return;
+            Post(new(this, type, hwnd) { Entry = entry });
+            return;
+        }
+
+        bool location = type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE;
+        bool visibility = IsVisibilityChange(type);
+        // Drop unrelated background noise, preserving invalidations of
+        // foreground baselines still waiting for UI delivery.
+        bool foregroundVisibility = false;
+        if (entry == null && (location || visibility))
+        {
+            bool baseline = _automatic.IsBaselineWindow(hwnd) || _queuedBaselines.ContainsKey(hwnd);
+            if (visibility)
+            {
+                foregroundVisibility = NativeMethods.IsForegroundRoot(hwnd);
+                if (!baseline && !foregroundVisibility) return;
+            }
+            else if (!baseline && !_manager.NormalClicks.MayHaveIntent(hwnd)
+                && !NativeMethods.IsForegroundRoot(hwnd)) return;
+        }
 
         var window = NativeMethods.ReadWindowIdentity(hwnd);
         if (!window.IsValid || window.ProcessId == Environment.ProcessId
+            || (entry != null && window != entry.Identity)
             || !NativeMethods.IsTopLevelWindow(hwnd)) return;
-        bool shift = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-        var observation = new Observation(window, eventTime,
-            _settings.InvertShiftClick ? !shift : shift, _manager.IsBusy);
-        // Snapshot now, rather than reading only when the debounce timer runs.
-        // Several WinEvents can otherwise collapse into one already-maximized state.
-        var automaticSample = NativeMethods.ReadAutomaticMaximizeSnapshot(window);
-        Post(() =>
+
+        // Only the latest placement is relevant to restore. Coalesce consecutive
+        // tracked moves, never crossing a visibility/activation or admission event.
+        if (location && entry != null && _lastPosted is { Type: NativeMethods.EVENT_OBJECT_LOCATIONCHANGE } move
+            && ReferenceEquals(move.Entry, entry))
         {
-            bool shown = type == NativeMethods.EVENT_OBJECT_SHOW;
-            bool hidden = type == NativeMethods.EVENT_OBJECT_HIDE;
-            bool cloakChanged = type == NativeMethods.EVENT_OBJECT_CLOAKED
-                || type == NativeMethods.EVENT_OBJECT_UNCLOAKED;
-            if (shown || hidden || cloakChanged)
-            {
-                _automatic.Forget(hwnd);
-                if (automaticSample.Eligible && !_tracker.IsTracked(hwnd))
-                    _automatic.Seed(automaticSample);
-            }
-            if (shown || hidden)
-            {
-                // Neither event means destruction; both invalidate stale hide decisions.
-                _hidden.Forget(window);
-                var entry = _tracker.Get(window.Hwnd);
-                if (entry != null) _hideInvalidations[window.Hwnd] = entry;
-                _nextLifecycleScan = 0;
-                return;
-            }
-            if (cloakChanged) return;
-            // Restore/close tracking is intentionally NOT filtered by foreground
-            // admission: a tracked background window must still be cleaned up.
-            // Reconcile only acts on observations of tracked windows or windows with a
-            // recorded native click; do not queue (and later re-read) anything else.
-            if (_tracker.IsTracked(hwnd) || _manager.NormalClicks.HasIntent(hwnd))
-                _observations[window] = observation;
-            if (_tracker.IsTracked(hwnd))
-            {
-                _automatic.Forget(hwnd);
-                return;
-            }
-            if (type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE)
-            {
-                bool nativeClick = _manager.NormalClicks.Observe(window,
-                    automaticSample.Maximized, eventTime);
-                _automatic.ObserveLocation(automaticSample,
-                    observation.Trigger && !observation.DuringOperation
-                        && !_manager.IsBusy && !nativeClick,
-                    eventTime, Environment.TickCount64);
-                LogRejectedAutomaticSample(automaticSample);
-            }
-            else if (type == NativeMethods.EVENT_SYSTEM_MOVESIZESTART)
-            {
-                if (automaticSample.Eligible) _automatic.Seed(automaticSample);
-            }
-            else if (type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND)
-            {
-                _automatic.MoveSizeEnded(window, Environment.TickCount64);
-            }
+            move.Time = eventTime;
+            return;
+        }
+
+        // Capture untracked transitions individually: a normal and a maximized
+        // state can both arrive before Reconcile runs. Move/size end only shortens
+        // the debounce and does not need an eligibility snapshot.
+        bool sample = entry == null && (location || type == NativeMethods.EVENT_SYSTEM_MOVESIZESTART
+            || foregroundVisibility);
+        bool trigger = false;
+        if (location && entry == null && !_manager.IsBusy)
+        {
+            bool shift = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+            trigger = _settings.InvertShiftClick ? !shift : shift;
+        }
+        var snapshot = sample ? NativeMethods.ReadAutomaticMaximizeSnapshot(window, validatedRoot: true) : default;
+        // Read every potentially relevant transition. An unchanged eligible
+        // normal state has no effect if there is no click or queued invalidation.
+        if (location && snapshot.Eligible && !snapshot.Maximized
+            && !_manager.NormalClicks.MayHaveIntent(hwnd)
+            && (_lastPosted == null ? _automatic.IsKnownNormal(window)
+                : _lastPosted.Type == type && _lastPosted.Sample.Eligible
+                    && !_lastPosted.Sample.Maximized && _lastPosted.Window == window)) return;
+
+        Post(new(this, type, hwnd)
+        {
+            Window = window,
+            Time = eventTime,
+            Entry = entry,
+            Sample = snapshot,
+            Trigger = trigger,
         });
+    }
+
+    private static bool IsVisibilityChange(uint type)
+        => type is NativeMethods.EVENT_OBJECT_SHOW or NativeMethods.EVENT_OBJECT_HIDE
+            or NativeMethods.EVENT_OBJECT_CLOAKED or NativeMethods.EVENT_OBJECT_UNCLOAKED;
+
+    private void Deliver(PostedEvent e)
+    {
+        if (_disposed) return;
+        // A COM call can pump an earlier timer tick before this delegate runs.
+        WakeFor(e);
+        var hwnd = e.Hwnd;
+        if (ReferenceEquals(_lastPosted, e)) _lastPosted = null;
+        if (e.Sample.Eligible && ReferenceEquals(_queuedBaselines.GetValueOrDefault(hwnd), e))
+            _queuedBaselines.Remove(hwnd);
+
+        if (e.Type == NativeMethods.EVENT_SYSTEM_FOREGROUND)
+        {
+            _automatic.Seed(e.Sample);
+            return;
+        }
+
+        var entry = _tracker.Get(hwnd);
+        if (e.Type == NativeMethods.EVENT_OBJECT_DESTROY)
+        {
+            _manager.NormalClicks.Forget(hwnd);
+            _automatic.Forget(hwnd);
+            if (entry != null && ReferenceEquals(entry, e.Entry))
+                _destroyed[hwnd] = entry;
+            return;
+        }
+
+        if (IsVisibilityChange(e.Type))
+        {
+            _automatic.Forget(hwnd);
+            if (e.Sample.Eligible && entry == null) _automatic.Seed(e.Sample);
+
+            // Cancel the old retry now. The separate tray cleanup timer can
+            // run before Reconcile, especially during a drag.
+            _hidden.Forget(e.Window);
+            if (entry != null && entry.Identity == e.Window && ReferenceEquals(entry, e.Entry))
+            {
+                _manager.CancelHiddenCleanup(entry);
+                _nextLifecycleScan = 0;
+            }
+            return;
+        }
+
+        // A tracked event cannot become a new maximize if the old tracking
+        // entry disappears before delivery, or restore its replacement.
+        if (entry != null || e.Entry != null)
+        {
+            _automatic.Forget(hwnd);
+            if (entry != null && entry.Identity == e.Window && ReferenceEquals(entry, e.Entry))
+                _observations[e.Window] = e;
+            return;
+        }
+
+        if (_manager.NormalClicks.HasIntent(hwnd)) _observations[e.Window] = e;
+        if (e.Type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE)
+        {
+            bool nativeClick = _manager.NormalClicks.Observe(e.Window, e.Sample.Maximized, e.Time);
+            _automatic.ObserveLocation(e.Sample, e.Trigger && !_manager.IsBusy && !nativeClick,
+                e.Time, Environment.TickCount64);
+            LogRejectedAutomaticSample(e.Sample);
+        }
+        else if (e.Type == NativeMethods.EVENT_SYSTEM_MOVESIZESTART)
+        {
+            if (e.Sample.Eligible) _automatic.Seed(e.Sample);
+        }
+        else if (e.Type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND)
+        {
+            _automatic.MoveSizeEnded(e.Window, Environment.TickCount64);
+        }
     }
 
     private bool InputLoopActive(WindowIdentity window)
         => (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
             || NativeMethods.IsMoveSizeActive(window);
 
+    private bool HasQueuedWork => _observations.Count != 0 || _destroyed.Count != 0
+        || _automatic.Pending != null;
+
     private void Reconcile()
     {
-        if (_disposed || _manager.IsBusy || _reconciling) return;
-        var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
-        if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
-            || (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground))) return;
+        if (_disposed || _reconciling) return;
         _reconciling = true;
         try
         {
-            foreach (var entry in _hideInvalidations.Values.ToArray())
-                _manager.CancelHiddenCleanup(entry);
-            _hideInvalidations.Clear();
+            if (_manager.IsBusy) return;
+            if (!HasQueuedWork)
+            {
+                long now = Environment.TickCount64;
+                if (now < _nextLifecycleScan) return;
+                if (_tracker.Count == 0 && !_manager.HasPendingCleanup)
+                {
+                    if (_hidden.HasCandidates) _hidden.RetainOnly(Array.Empty<WindowIdentity>());
+                    _nextLifecycleScan = now + IdleIntervalMs;
+                    return;
+                }
+            }
+
+            if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return;
+            var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
+            if (foreground.IsValid && NativeMethods.IsMoveSizeActiveOnThread(foreground.ThreadId)) return;
+
             foreach (var pair in _destroyed.ToArray())
             {
                 _destroyed.Remove(pair.Key);
@@ -202,44 +286,25 @@ internal sealed class WindowMonitor : IDisposable
                     _manager.HandleWindowDestroyed(pair.Key);
             }
 
-            foreach (var pair in _observations.ToArray())
+            foreach (var window in _observations.Keys.ToArray())
             {
-                _observations.Remove(pair.Key);
-                var observed = pair.Value;
-                var window = observed.Window;
-                if (!NativeMethods.MatchesWindow(window)) continue;
+                if (!_observations.Remove(window, out var observed)
+                    || !ReferenceEquals(_tracker.Get(window.Hwnd), observed.Entry)
+                    || !NativeMethods.MatchesWindow(window)) continue;
+
                 var placement = NativeMethods.WINDOWPLACEMENT.Default;
                 if (!NativeMethods.GetWindowPlacement(window.Hwnd, ref placement)) continue;
                 bool maximized = placement.showCmd == NativeMethods.SW_MAXIMIZE;
                 _manager.NormalClicks.Observe(window, maximized, observed.Time);
-                var entry = _tracker.Get(window.Hwnd);
-                if (entry != null)
+                if (observed.Entry == null || maximized) continue;
+                if (InputLoopActive(window))
                 {
-                    if (!maximized) _pendingRestore[window] = entry;
-                    else _pendingRestore.Remove(window);
+                    _observations.TryAdd(window, observed);
                     continue;
                 }
-                // Automatic admission was decided from callback-time snapshots.
-                // Reading a maximized placement here cannot create new intent.
-            }
-
-            foreach (var pair in _pendingRestore.ToArray())
-            {
-                var window = pair.Key;
-                if (!ReferenceEquals(_tracker.Get(window.Hwnd), pair.Value)
-                    || !NativeMethods.MatchesWindow(window))
-                {
-                    _pendingRestore.Remove(window);
-                    continue;
-                }
-                if (InputLoopActive(window)) continue;
-                var placement = NativeMethods.WINDOWPLACEMENT.Default;
-                if (!NativeMethods.GetWindowPlacement(window.Hwnd, ref placement)) continue;
-                _pendingRestore.Remove(window);
                 // A hide may change showCmd too. Keep it on the debounced hide path.
-                if (!NativeMethods.IsWindowVisible(window.Hwnd)) continue;
-                if (placement.showCmd != NativeMethods.SW_MAXIMIZE)
-                    _manager.RestoreObserved(pair.Value);
+                if (NativeMethods.IsWindowVisible(window.Hwnd))
+                    _manager.RestoreObserved(observed.Entry);
             }
 
             if (_automatic.Pending is { } pending)
@@ -263,7 +328,7 @@ internal sealed class WindowMonitor : IDisposable
             {
                 _nextLifecycleScan = scanStart + IdleIntervalMs;
                 var entries = _tracker.GetAll();
-                _hidden.RetainOnly(entries.Select(e => e.Identity));
+                if (_hidden.HasCandidates) _hidden.RetainOnly(entries.Select(e => e.Identity));
                 Guid? currentDuringScan = null;
                 foreach (var entry in entries)
                 {
@@ -280,17 +345,16 @@ internal sealed class WindowMonitor : IDisposable
                 }
                 _manager.RetryPendingCleanup(scanStart);
             }
-
-            bool idle = _observations.Count == 0 && _pendingRestore.Count == 0
-                && _destroyed.Count == 0 && _hideInvalidations.Count == 0
-                && _automatic.Pending is null;
-            SetTimerInterval(idle ? IdleIntervalMs : ActiveIntervalMs);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"WindowMonitor: Reconciliation failed: {ex}");
         }
-        finally { _reconciling = false; }
+        finally
+        {
+            _reconciling = false;
+            ScheduleTick(HasQueuedWork);
+        }
     }
 
     private void LogRejectedAutomaticSample(AutomaticMaximizeSnapshot sample)
@@ -302,20 +366,36 @@ internal sealed class WindowMonitor : IDisposable
             + $"pid={sample.Window.ProcessId} tid={sample.Window.ThreadId} reason={sample.Reason}");
     }
 
-    private void SetTimerInterval(int interval)
+    private void ScheduleTick(bool active)
     {
-        // Changing a running WinForms timer's interval restarts it; only do so on change.
+        // Changing a running WinForms timer's interval restarts it. A short
+        // burst just before a lifecycle scan must not postpone it another second.
+        int interval = active ? ActiveIntervalMs : IdleIntervalMs;
+        long remaining = _nextLifecycleScan - Environment.TickCount64;
+        if (remaining <= 0) interval = ActiveIntervalMs; // Input or a COM call deferred a due scan.
+        else if (remaining < interval) interval = (int)remaining;
         if (!_disposed && _timer.Interval != interval) _timer.Interval = interval;
     }
 
-    private void Post(Action action)
+    private void WakeFor(PostedEvent e)
+    {
+        if (_timer.Interval <= ActiveIntervalMs) return;
+        if (e.Entry != null || e.Type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
+            || e.Type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND || _manager.NormalClicks.HasIntent(e.Hwnd))
+            ScheduleTick(active: true);
+    }
+
+    private void Post(PostedEvent e)
     {
         if (_disposed || _syncControl.IsDisposed || !_syncControl.IsHandleCreated) return;
         try
         {
-            _syncControl.BeginInvoke(() => { if (!_disposed) action(); });
-            // WinEvent callbacks run on the UI thread that installed the hooks.
-            SetTimerInterval(ActiveIntervalMs);
+            _syncControl.BeginInvoke((Action)e.Deliver);
+            _lastPosted = e;
+            if (e.Sample.Eligible) _queuedBaselines[e.Hwnd] = e;
+
+            // WinEvents arrive on the UI thread that installed the hooks.
+            WakeFor(e);
         }
         catch (InvalidOperationException) { /* The control is shutting down. */ }
     }
@@ -336,8 +416,8 @@ internal sealed class WindowMonitor : IDisposable
         UnhookAll();
         _observations.Clear();
         _automatic.Reset();
-        _pendingRestore.Clear();
+        _lastPosted = null;
+        _queuedBaselines.Clear();
         _destroyed.Clear();
-        _hideInvalidations.Clear();
     }
 }

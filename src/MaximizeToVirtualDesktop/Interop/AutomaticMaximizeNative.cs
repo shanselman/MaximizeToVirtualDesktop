@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace MaximizeToVirtualDesktop.Interop;
 
@@ -12,8 +11,8 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")]
     private static extern IntPtr GetShellWindow();
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern int GetClassName(IntPtr hwnd, StringBuilder buffer, int count);
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", ExactSpelling = true)]
+    private static extern unsafe int GetClassName(IntPtr hwnd, char* buffer, int count);
 
     // GWL_STYLE/GWL_EXSTYLE are 32-bit style values on both x64 and ARM64.
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
@@ -27,29 +26,32 @@ internal static partial class NativeMethods
         return value != 0 || Marshal.GetLastPInvokeError() == 0;
     }
 
-    internal static AutomaticMaximizeSnapshot ReadAutomaticMaximizeSnapshot(WindowIdentity window)
+    internal static unsafe AutomaticMaximizeSnapshot ReadAutomaticMaximizeSnapshot(WindowIdentity window,
+        bool validatedRoot = false)
     {
         bool maximized = false;
         AutomaticMaximizeSnapshot Reject(string reason) => new(window, maximized, false, reason);
-        if (!MatchesWindow(window)) return Reject("invalid-identity");
+        // WinEvent callbacks already read the identity and validated the root.
+        // Delayed checks must start from scratch. Always recheck before admission.
+        if (!validatedRoot && !MatchesWindow(window)) return Reject("invalid-identity");
         var placement = WINDOWPLACEMENT.Default;
         if (!GetWindowPlacement(window.Hwnd, ref placement)) return Reject("placement-unavailable");
         maximized = placement.showCmd == SW_MAXIMIZE;
         if (window.ProcessId == Environment.ProcessId) return Reject("own-process");
-        if (!IsTopLevelWindow(window.Hwnd)) return Reject("not-root-window");
+        if (!validatedRoot && !IsTopLevelWindow(window.Hwnd)) return Reject("not-root-window");
         if (!IsWindowVisible(window.Hwnd)) return Reject("hidden");
         if (IsIconic(window.Hwnd)) return Reject("minimized");
         if (!TryGetCloakFlags(window.Hwnd, out uint cloak)) return Reject("cloak-unavailable");
         if (cloak != 0) return Reject($"cloaked:0x{cloak:X}");
         // Exact root equality, not just PID equality: hosts can own unrelated windows.
-        IntPtr foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero || GetAncestor(foreground, GA_ROOT) != window.Hwnd)
-            return Reject("not-foreground");
+        if (!IsForegroundRoot(window.Hwnd)) return Reject("not-foreground");
         if (window.Hwnd == GetShellWindow()) return Reject("shell-window");
-        var className = new StringBuilder(256);
-        if (GetClassName(window.Hwnd, className, className.Capacity) == 0)
-            return Reject("class-unavailable");
-        if (className.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+        const int capacity = 256;
+        char* buffer = stackalloc char[capacity];
+        int length = GetClassName(window.Hwnd, buffer, capacity);
+        if (length == 0) return Reject("class-unavailable");
+        var className = new ReadOnlySpan<char>(buffer, length);
+        if (className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
             return Reject("shell-surface");
         if (!TryReadAutomaticStyle(window.Hwnd, -16, out uint style)
             || !TryReadAutomaticStyle(window.Hwnd, -20, out uint extendedStyle))
