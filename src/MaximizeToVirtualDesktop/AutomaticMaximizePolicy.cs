@@ -31,6 +31,9 @@ internal sealed class AutomaticMaximizePolicy
         Pending = null;
     }
 
+    /// <summary>True when <paramref name="hwnd"/> is the window the baseline describes.</summary>
+    public bool IsBaselineWindow(IntPtr hwnd) => _known && _window.Hwnd == hwnd;
+
     public void Forget(IntPtr hwnd)
     {
         if (_known && _window.Hwnd == hwnd) Reset();

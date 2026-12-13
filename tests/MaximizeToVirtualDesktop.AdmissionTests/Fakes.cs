@@ -13,6 +13,7 @@ namespace System.Windows.Forms
         public bool IsHandleCreated { get; set; } = true;
         public void BeginInvoke(Action action) => _queue.Enqueue(action);
         public void Drain() { while (_queue.TryDequeue(out var action)) action(); }
+        public int Pending => _queue.Count;
     }
     internal sealed class Timer : IDisposable
     {
@@ -24,6 +25,7 @@ namespace System.Windows.Forms
         public void Start() => _enabled = true;
         public void Stop() => _enabled = false;
         public void Dispose() { Stop(); Timers.Remove(this); }
+        public static int LastInterval => Timers.Count > 0 ? Timers[^1].Interval : -1;
         public static void FireAll()
         {
             foreach (var timer in Timers.ToArray())
@@ -93,6 +95,7 @@ namespace MaximizeToVirtualDesktop.Interop
         internal static bool MatchesWindow(WindowIdentity window)
             => window.IsValid && ReadWindowIdentity(window.Hwnd) == window;
         internal static bool IsTopLevelWindow(IntPtr hwnd) => Windows.ContainsKey(hwnd);
+        internal static bool IsForegroundRoot(IntPtr hwnd) => hwnd != IntPtr.Zero && Foreground == hwnd;
         internal static bool IsMoveSizeActive(WindowIdentity window) => Moving;
         internal static short GetAsyncKeyState(int key)
             => (short)((key == VK_LBUTTON ? LeftDown : ShiftDown) ? short.MinValue : 0);

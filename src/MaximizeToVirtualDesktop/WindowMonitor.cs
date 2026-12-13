@@ -14,6 +14,10 @@ internal sealed class WindowMonitor : IDisposable
     private readonly AppSettings _settings;
     private readonly NativeMethods.WinEventProc _eventProc;
     private readonly List<IntPtr> _hooks = new();
+    // Poll quickly only while there is queued work; otherwise wake once a second for the
+    // lifecycle scan. A 100 ms timer that never stops costs 10 wakeups/s on an idle machine.
+    private const int ActiveIntervalMs = 100;
+    private const int IdleIntervalMs = 1000;
     private readonly System.Windows.Forms.Timer _timer;
     private bool _disposed;
     private bool _reconciling;
@@ -37,7 +41,7 @@ internal sealed class WindowMonitor : IDisposable
         _syncControl = syncControl;
         _settings = settings;
         _eventProc = OnWinEvent;
-        _timer = new System.Windows.Forms.Timer { Interval = 100 };
+        _timer = new System.Windows.Forms.Timer { Interval = ActiveIntervalMs };
         _timer.Tick += (_, _) => Reconcile();
     }
 
@@ -101,6 +105,17 @@ internal sealed class WindowMonitor : IDisposable
             return;
         }
 
+        // LOCATIONCHANGE fires for every move/resize of every window in the session.
+        // Most of it cannot matter: the window is not tracked, has no recorded native
+        // click, is not the admission baseline, and is not foreground (so the snapshot
+        // below would only report it ineligible, and forgetting a non-baseline window is
+        // a no-op). Drop it before the snapshot (~15 Win32/DWM calls) and the UI post.
+        if (type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
+            && !_tracker.IsTracked(hwnd)
+            && !_manager.NormalClicks.HasIntent(hwnd)
+            && !_automatic.IsBaselineWindow(hwnd)
+            && !NativeMethods.IsForegroundRoot(hwnd)) return;
+
         var window = NativeMethods.ReadWindowIdentity(hwnd);
         if (!window.IsValid || window.ProcessId == Environment.ProcessId
             || !NativeMethods.IsTopLevelWindow(hwnd)) return;
@@ -134,7 +149,10 @@ internal sealed class WindowMonitor : IDisposable
             if (cloakChanged) return;
             // Restore/close tracking is intentionally NOT filtered by foreground
             // admission: a tracked background window must still be cleaned up.
-            _observations[window] = observation;
+            // Reconcile only acts on observations of tracked windows or windows with a
+            // recorded native click; do not queue (and later re-read) anything else.
+            if (_tracker.IsTracked(hwnd) || _manager.NormalClicks.HasIntent(hwnd))
+                _observations[window] = observation;
             if (_tracker.IsTracked(hwnd))
             {
                 _automatic.Forget(hwnd);
@@ -257,6 +275,11 @@ internal sealed class WindowMonitor : IDisposable
                 // Includes missed DESTROY events and failed cleanup of still-live windows.
                 _manager.CleanupStaleEntries();
             }
+
+            bool idle = _observations.Count == 0 && _pendingRestore.Count == 0
+                && _destroyed.Count == 0 && _hideInvalidations.Count == 0
+                && _automatic.Pending is null;
+            SetTimerInterval(idle ? IdleIntervalMs : ActiveIntervalMs);
         }
         catch (Exception ex)
         {
@@ -274,12 +297,20 @@ internal sealed class WindowMonitor : IDisposable
             + $"pid={sample.Window.ProcessId} tid={sample.Window.ThreadId} reason={sample.Reason}");
     }
 
+    private void SetTimerInterval(int interval)
+    {
+        // Changing a running WinForms timer's interval restarts it; only do so on change.
+        if (!_disposed && _timer.Interval != interval) _timer.Interval = interval;
+    }
+
     private void Post(Action action)
     {
         if (_disposed || _syncControl.IsDisposed || !_syncControl.IsHandleCreated) return;
         try
         {
             _syncControl.BeginInvoke(() => { if (!_disposed) action(); });
+            // WinEvent callbacks run on the UI thread that installed the hooks.
+            SetTimerInterval(ActiveIntervalMs);
         }
         catch (InvalidOperationException) { /* The control is shutting down. */ }
     }

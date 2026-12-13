@@ -36,6 +36,13 @@ internal static partial class NativeMethods
     internal static bool IsTopLevelWindow(IntPtr hwnd)
         => hwnd != IntPtr.Zero && GetAncestor(hwnd, GA_ROOT) == hwnd;
 
+    /// <summary>Same foreground test automatic admission uses, without the rest of the snapshot.</summary>
+    internal static bool IsForegroundRoot(IntPtr hwnd)
+    {
+        IntPtr foreground = GetForegroundWindow();
+        return foreground != IntPtr.Zero && GetAncestor(foreground, GA_ROOT) == hwnd;
+    }
+
     internal static bool IsMoveSizeActive(WindowIdentity window)
     {
         if (!MatchesWindow(window)) return false;

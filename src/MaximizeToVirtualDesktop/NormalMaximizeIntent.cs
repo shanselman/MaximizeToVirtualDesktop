@@ -53,5 +53,7 @@ internal sealed class NormalMaximizeIntent
         return maximized;
     }
 
+    public bool HasIntent(IntPtr hwnd) => _intents.ContainsKey(hwnd);
+
     public void Forget(IntPtr hwnd) => _intents.Remove(hwnd);
 }

@@ -181,4 +181,27 @@ Scenario((ui, manager, tracker) =>
     ui.Drain(); System.Windows.Forms.Timer.FireAll();
     Check(manager.Destroyed.Contains(b.Hwnd), "Tracked background destruction remains handled");
 });
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    Check(ui.Pending == 0, "Untracked background location noise is dropped before any UI work");
+    NativeMethods.Foreground = b.Hwnd;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    Check(ui.Pending == 1, "Foreground window location changes are still observed");
+});
+Scenario((ui, manager, tracker) =>
+{
+    System.Windows.Forms.Timer.FireAll();
+    Check(System.Windows.Forms.Timer.LastInterval == 1000, "Idle monitor backs off to the lifecycle cadence");
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(System.Windows.Forms.Timer.LastInterval == 100, "New work restores the fast cadence");
+    ui.Drain(); System.Windows.Forms.Timer.FireAll();
+    Check(System.Windows.Forms.Timer.LastInterval == 100 && manager.Maximized.Count == 0,
+        "A not-yet-due admission keeps the fast cadence");
+    Ready(ui, a);
+    Check(manager.Maximized.Count == 1 && System.Windows.Forms.Timer.LastInterval == 1000,
+        "Completed work returns to the idle cadence");
+});
 Console.WriteLine($"PASS: {assertions} admission assertions (fake platform; no Windows/COM integration).");
