@@ -1,6 +1,7 @@
 // Test-only adapters: execute the production monitor without Windows or COM.
 // They do NOT validate P/Invoke signatures, real WinEvent ordering, or Explorer.
 global using System.Windows.Forms;
+global using Environment = MaximizeToVirtualDesktop.TestEnvironment;
 using MaximizeToVirtualDesktop;
 using MaximizeToVirtualDesktop.Interop;
 
@@ -35,6 +36,12 @@ namespace System.Windows.Forms
 }
 namespace MaximizeToVirtualDesktop
 {
+    // The linked monitor and the fake WinEvent source use the same clock.
+    internal static class TestEnvironment
+    {
+        public const int ProcessId = 1;
+        public static long TickCount64 { get; set; } = 10000;
+    }
     internal sealed class AppSettings { public bool InvertShiftClick { get; set; } = true; }
     internal sealed record TrackingEntry(WindowIdentity Identity, Guid TempDesktopId)
     { public IntPtr Hwnd => Identity.Hwnd; }
@@ -51,12 +58,22 @@ namespace MaximizeToVirtualDesktop
         public NormalMaximizeIntent NormalClicks { get; } = new();
         public readonly List<IntPtr> Maximized = new(), Restored = new(), Destroyed = new();
         public void MaximizeToDesktop(IntPtr hwnd) => Maximized.Add(hwnd);
-        public void Restore(IntPtr hwnd) => Restored.Add(hwnd);
+        public readonly List<IntPtr> Hidden = new();
+        public TrackingEntry? PendingHiddenCleanup { get; set; }
+        public void RestoreObserved(TrackingEntry entry) => Restored.Add(entry.Hwnd);
         public void HandleWindowDestroyed(IntPtr hwnd) => Destroyed.Add(hwnd);
-        public void CancelHiddenCleanup(TrackingEntry entry) { }
-        public bool IsHiddenCandidate(TrackingEntry entry) => false;
-        public void HandleWindowHidden(IntPtr hwnd) { }
-        public void CleanupStaleEntries() { }
+        public void CancelHiddenCleanup(TrackingEntry entry)
+        {
+            if (ReferenceEquals(PendingHiddenCleanup, entry)) PendingHiddenCleanup = null;
+        }
+        public bool IsHiddenCandidate(TrackingEntry entry)
+            => NativeMethods.MatchesWindow(entry.Identity) && !NativeMethods.IsWindowVisible(entry.Hwnd);
+        public void HandleWindowHidden(IntPtr hwnd) => Hidden.Add(hwnd);
+        public void CleanupStaleEntries()
+        {
+            if (PendingHiddenCleanup is { } pending && IsHiddenCandidate(pending))
+                HandleWindowHidden(pending.Hwnd);
+        }
     }
 }
 namespace MaximizeToVirtualDesktop.Interop

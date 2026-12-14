@@ -1,5 +1,6 @@
 using MaximizeToVirtualDesktop;
 using MaximizeToVirtualDesktop.Interop;
+using Timer = System.Windows.Forms.Timer;
 
 int assertions = 0;
 void Check(bool condition, string name)
@@ -180,6 +181,46 @@ Scenario((ui, manager, tracker) =>
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_DESTROY, b.Hwnd);
     ui.Drain(); System.Windows.Forms.Timer.FireAll();
     Check(manager.Destroyed.Contains(b.Hwnd), "Tracked background destruction remains handled");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var hidden = Max(b) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.Windows[b.Hwnd] = hidden;
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    Timer.FireAll();
+    Check(manager.Hidden.Count == 0, "The first hidden sample starts the debounce");
+
+    // Both events happen between lifecycle scans while the same HWND remains hidden.
+    TestEnvironment.TickCount64 += 100;
+    NativeMethods.Windows[b.Hwnd] = hidden with { Reason = "cloaked:0x2" };
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_CLOAKED, b.Hwnd);
+    TestEnvironment.TickCount64 += 850;
+    NativeMethods.Windows[b.Hwnd] = hidden;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_UNCLOAKED, b.Hwnd);
+    ui.Drain();
+    TestEnvironment.TickCount64 += 50;
+    Timer.FireAll();
+    Check(manager.Hidden.Count == 0, "Cloaking interrupted the previous hidden interval");
+    TestEnvironment.TickCount64 += 1000;
+    Timer.FireAll();
+    Check(manager.Hidden.SequenceEqual(new[] { b.Hwnd }), "Sustained hiding after uncloak still triggers cleanup");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var entry = new TrackingEntry(b, Guid.NewGuid());
+    tracker.Entries[b.Hwnd] = entry;
+    manager.PendingHiddenCleanup = entry;
+    NativeMethods.LeftDown = true;
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_SHOW, b.Hwnd);
+    NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_HIDE, b.Hwnd);
+    Check(manager.PendingHiddenCleanup is null, "SHOW/HIDE cancels the old retry before posted work runs");
+    ui.Drain();
+    Timer.FireAll(); // Reconcile is blocked by the pressed mouse button.
+    NativeMethods.LeftDown = false;
+    manager.CleanupStaleEntries(); // Tray timer before the next monitor tick.
+    Check(manager.Hidden.Count == 0, "Independent cleanup cannot reuse the previous hidden interval");
 });
 Scenario((ui, manager, tracker) =>
 {

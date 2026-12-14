@@ -24,7 +24,7 @@ namespace MaximizeToVirtualDesktop
         public bool RemoveSucceeds = true;
         public int RemoveCalls, MoveCalls;
         public readonly HashSet<Guid> Desktops = new();
-        public Action? DuringRemove;
+        public Action? DuringLookup, DuringRemove;
         public Guid? GetCurrentDesktopId() => Current;
         public Guid? GetDesktopIdForWindow(IntPtr hwnd)
             => NativeMethods.Windows.TryGetValue(hwnd, out var w) ? w.Desktop : null;
@@ -45,9 +45,12 @@ namespace MaximizeToVirtualDesktop
         public bool SwitchToDesktop(IVirtualDesktop desktop)
         { Current = ((FakeDesktop)desktop).Id; return true; }
         public bool RemoveDesktop(IVirtualDesktop desktop)
-            => RemoveDesktop(((FakeDesktop)desktop).Id, Current);
-        public bool RemoveDesktop(Guid id, Guid preferred)
+            => RemoveDesktop(((FakeDesktop)desktop).Id, Current, out _);
+        public bool RemoveDesktop(Guid id, Guid preferred, out Guid? currentBefore, Func<bool>? canRemove = null)
         {
+            currentBefore = Current;
+            DuringLookup?.Invoke();
+            if (canRemove != null && !canRemove()) return false;
             RemoveCalls++;
             DuringRemove?.Invoke();
             if (!RemoveSucceeds) return false;

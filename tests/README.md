@@ -8,9 +8,9 @@ Run them with `dotnet run`, not `dotnet test`.
 
 The draft was prepared with AI assistance. On Linux with the .NET 10 SDK,
 the application and the probe compile (`-p:EnableWindowsTargeting=true`, no
-warnings) and all three managed suites pass. **PowerShell execution and real
-Windows/Shell tests have not been run.** Expected outcomes below are not test
-results.
+warnings) and all three managed suites pass. The retry fixes were also checked
+with `Test-On-Windows.ps1` on Windows. **Real Windows/Shell tests have not been
+run.** Expected outcomes below are not test results.
 
 ## Build and run
 
@@ -36,8 +36,8 @@ dotnet run --project tests/MaximizeToVirtualDesktop.AdmissionTests -c Release
 | Suite | Scope | Not covered |
 |---|---|---|
 | PolicyTests | Native maximize intent, wrapping timestamps, hidden-window debounce, fallback policy | Win32/COM |
-| CleanupTests | Production manager/tracker with failures, retries, reentrancy, visibility changes, stale entries | Real Shell deletion/migration and COM references |
-| AdmissionTests | Production monitor and admission policy with fake WinEvents/UI queue | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
+| CleanupTests | Production manager/tracker, automatic vs. explicit restore retries, visibility changes during desktop lookup, stale entries | Real Shell deletion/migration and COM references |
+| AdmissionTests | Production monitor and admission policy with fake WinEvents/UI queue, interrupted hidden intervals and independent cleanup timer | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
 
 A fake with a `cloaked` flag does not prove that the real DWM adapter works.
 Likewise, fake Shell migration is a model to review, not evidence of actual

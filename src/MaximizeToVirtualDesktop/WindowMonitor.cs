@@ -23,7 +23,6 @@ internal sealed class WindowMonitor : IDisposable
     private bool _reconciling;
     private long _nextLifecycleScan;
     private readonly HiddenWindowPolicy _hidden = new();
-    private readonly Dictionary<IntPtr, TrackingEntry> _hideInvalidations = new();
 
     private readonly record struct Observation(WindowIdentity Window, uint Time,
         bool Trigger, bool DuringOperation);
@@ -119,6 +118,16 @@ internal sealed class WindowMonitor : IDisposable
         var window = NativeMethods.ReadWindowIdentity(hwnd);
         if (!window.IsValid || window.ProcessId == Environment.ProcessId
             || !NativeMethods.IsTopLevelWindow(hwnd)) return;
+        bool visibilityChanged = type is NativeMethods.EVENT_OBJECT_SHOW or NativeMethods.EVENT_OBJECT_HIDE
+            or NativeMethods.EVENT_OBJECT_CLOAKED or NativeMethods.EVENT_OBJECT_UNCLOAKED;
+        if (visibilityChanged && _tracker.Get(hwnd) is { } tracked && tracked.Identity == window)
+        {
+            // Out-of-context WinEvents run on the installing UI thread. Invalidate
+            // only: COM may resume or the tray timer may fire before BeginInvoke.
+            _hidden.Forget(window);
+            _manager.CancelHiddenCleanup(tracked);
+            _nextLifecycleScan = 0;
+        }
         bool shift = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
         var observation = new Observation(window, eventTime,
             _settings.InvertShiftClick ? !shift : shift, _manager.IsBusy);
@@ -127,26 +136,13 @@ internal sealed class WindowMonitor : IDisposable
         var automaticSample = NativeMethods.ReadAutomaticMaximizeSnapshot(window);
         Post(() =>
         {
-            bool shown = type == NativeMethods.EVENT_OBJECT_SHOW;
-            bool hidden = type == NativeMethods.EVENT_OBJECT_HIDE;
-            bool cloakChanged = type == NativeMethods.EVENT_OBJECT_CLOAKED
-                || type == NativeMethods.EVENT_OBJECT_UNCLOAKED;
-            if (shown || hidden || cloakChanged)
+            if (visibilityChanged)
             {
                 _automatic.Forget(hwnd);
                 if (automaticSample.Eligible && !_tracker.IsTracked(hwnd))
                     _automatic.Seed(automaticSample);
-            }
-            if (shown || hidden)
-            {
-                // Neither event means destruction; both invalidate stale hide decisions.
-                _hidden.Forget(window);
-                var entry = _tracker.Get(window.Hwnd);
-                if (entry != null) _hideInvalidations[window.Hwnd] = entry;
-                _nextLifecycleScan = 0;
                 return;
             }
-            if (cloakChanged) return;
             // Restore/close tracking is intentionally NOT filtered by foreground
             // admission: a tracked background window must still be cleaned up.
             // Reconcile only acts on observations of tracked windows or windows with a
@@ -192,9 +188,6 @@ internal sealed class WindowMonitor : IDisposable
         _reconciling = true;
         try
         {
-            foreach (var entry in _hideInvalidations.Values.ToArray())
-                _manager.CancelHiddenCleanup(entry);
-            _hideInvalidations.Clear();
             foreach (var pair in _destroyed.ToArray())
             {
                 _destroyed.Remove(pair.Key);
@@ -239,7 +232,7 @@ internal sealed class WindowMonitor : IDisposable
                 // A hide may change showCmd too. Keep it on the debounced hide path.
                 if (!NativeMethods.IsWindowVisible(window.Hwnd)) continue;
                 if (placement.showCmd != NativeMethods.SW_MAXIMIZE)
-                    _manager.Restore(window.Hwnd);
+                    _manager.RestoreObserved(pair.Value);
             }
 
             if (_automatic.Pending is { } pending)
@@ -277,7 +270,7 @@ internal sealed class WindowMonitor : IDisposable
             }
 
             bool idle = _observations.Count == 0 && _pendingRestore.Count == 0
-                && _destroyed.Count == 0 && _hideInvalidations.Count == 0
+                && _destroyed.Count == 0
                 && _automatic.Pending is null;
             SetTimerInterval(idle ? IdleIntervalMs : ActiveIntervalMs);
         }
@@ -333,6 +326,5 @@ internal sealed class WindowMonitor : IDisposable
         _automatic.Reset();
         _pendingRestore.Clear();
         _destroyed.Clear();
-        _hideInvalidations.Clear();
     }
 }

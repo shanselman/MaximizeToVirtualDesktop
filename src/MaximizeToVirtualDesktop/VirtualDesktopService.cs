@@ -268,8 +268,12 @@ internal sealed class VirtualDesktopService : IDisposable
     /// Remove an owned desktop using freshly resolved IDs and an explicit fallback.
     /// A failed enumeration is not evidence that the desktop has been deleted.
     /// </summary>
-    public bool RemoveDesktop(Guid desktopId, Guid preferredFallbackId)
+    public bool RemoveDesktop(Guid desktopId, Guid preferredFallbackId, out Guid? currentBefore,
+        Func<bool>? canRemove = null)
     {
+        currentBefore = null;
+        var manager = _managerInternal;
+        if (manager == null) return false;
         IVirtualDesktop? desktop = null;
         IVirtualDesktop? fallback = null;
         try
@@ -282,13 +286,16 @@ internal sealed class VirtualDesktopService : IDisposable
                 preferredFallbackId, currentId.Value);
             if (fallbackId == null) return false; // Never delete the last desktop.
 
-            desktop = _managerInternal!.FindDesktop(ref desktopId);
+            desktop = manager.FindDesktop(ref desktopId);
             var selectedId = fallbackId.Value;
-            fallback = _managerInternal.FindDesktop(ref selectedId);
+            fallback = manager.FindDesktop(ref selectedId);
             // Shell migrates this desktop's views to the fallback. A hidden tray
             // window need not expose a movable IApplicationView to our process.
-            // Do not start a separate animation immediately before removing its source.
-            _managerInternal.RemoveDesktop(desktop, fallback);
+            // COM calls above may have pumped messages, invalidating this decision.
+            if (canRemove != null && !canRemove()) return false;
+            if (!ReferenceEquals(_managerInternal, manager)) return false;
+            currentBefore = currentId;
+            manager.RemoveDesktop(desktop, fallback);
             Trace.WriteLine($"VirtualDesktopService: Removed {desktopId}; fallback={selectedId}");
             return true;
         }

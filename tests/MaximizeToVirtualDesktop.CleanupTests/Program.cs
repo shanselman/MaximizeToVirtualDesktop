@@ -59,6 +59,41 @@ f.Manager.Restore(f.Hwnd);
 Check(NativeMethods.PlacementWrites == 0, "Drag-to-restore retains its current placement");
 
 f = new Fixture();
+f.Window.Placement = new() { showCmd = NativeMethods.SW_SHOWNORMAL };
+f.Vds.RemoveSucceeds = false;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Vds.RemoveCalls == 1 && f.Tracker.Count == 1, "Failed automatic restore keeps ownership");
+f.Window.Placement = new() { showCmd = NativeMethods.SW_MAXIMIZE };
+f.Vds.RemoveSucceeds = true; f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 1 && f.Vds.RemoveCalls == 1 && NativeMethods.PlacementWrites == 0,
+    "Re-maximize cancels a failed automatic restore without touching placement");
+f.Window.Placement = new() { showCmd = NativeMethods.SW_SHOWNORMAL };
+f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 1, "The canceled automatic restore cannot revive on a later scan");
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2, "A fresh restore observation can still clean up");
+
+f = new Fixture();
+f.Window.Placement = new() { showCmd = NativeMethods.SW_SHOWNORMAL };
+f.Vds.RemoveSucceeds = false;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+f.Window.Visible = false;
+f.Vds.RemoveSucceeds = true; f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 1 && f.Vds.RemoveCalls == 1, "A newly hidden window waits for the hide debounce");
+
+f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Manager.Toggle(f.Hwnd);
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+f.Vds.RemoveSucceeds = true; f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2 && NativeMethods.PlacementWrites == 1,
+    "An explicit toggle still retries while the tracked window is maximized");
+
+f = new Fixture();
 f.Vds.Current = f.Other;
 f.Manager.Restore(f.Hwnd);
 Check(f.Vds.Current == f.Other && NativeMethods.ForegroundWrites == 0, "Background cleanup does not steal focus");
@@ -121,6 +156,41 @@ f.Vds.RemoveSucceeds = true; f.Now += 1001;
 f.Manager.CleanupStaleEntries();
 Check(f.Vds.RemoveCalls == 1 && f.Tracker.Count == 1,
     "A show/hide pair invalidates the old retry even if the window is hidden again");
+
+f = new Fixture();
+f.Window.Visible = false;
+f.Vds.DuringLookup = () => f.Manager.CancelHiddenCleanup(f.Tracker.Get(f.Hwnd)!);
+f.Manager.HandleWindowHidden(f.Hwnd);
+Check(f.Vds.RemoveCalls == 0 && f.Tracker.Count == 1 && !f.Manager.HasPendingCleanup,
+    "A visibility event pumped while resolving desktop IDs cancels removal");
+
+f = new Fixture();
+f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+f.Vds.DuringLookup = () => f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Vds.RemoveCalls == 0 && !f.Manager.HasPendingCleanup,
+    "Re-maximizing during Shell lookup also cancels observed restore");
+
+foreach (bool show in new[] { true, false })
+{
+    f = new Fixture();
+    f.Window.Visible = false;
+    f.Vds.DuringLookup = () =>
+    {
+        if (show) f.Window.Visible = true;
+        else f.Window.Cloak = 2;
+    };
+    f.Manager.HandleWindowHidden(f.Hwnd);
+    Check(f.Vds.RemoveCalls == 0 && !f.Manager.HasPendingCleanup,
+        "A show or cloak change during lookup cancels cleanup before WinEvent delivery");
+}
+
+f = new Fixture();
+f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+f.Vds.DuringRemove = () => f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Tracker.Count == 0 && NativeMethods.PlacementWrites == 0,
+    "A maximize during removal is not overwritten by the completed automatic restore");
 
 Console.WriteLine($"PASS: {assertions} production manager/tracker assertions with platform fakes.");
 

@@ -17,12 +17,13 @@ internal sealed class FullScreenManager
     private bool _operationInProgress;
     internal bool IsBusy => _operationInProgress;
     internal NormalMaximizeIntent NormalClicks { get; } = new();
-    private enum CleanupReason { Restore, Hidden, Destroyed }
+    private enum CleanupReason { Restore, ObservedRestore, Hidden, Destroyed }
     private sealed record CleanupRequest(TrackingEntry Entry, CleanupReason Reason)
     {
         public long RetryAt { get; set; }
     }
     private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
+    internal bool HasPendingCleanup => _pendingCleanup.Count != 0;
 
     public FullScreenManager(VirtualDesktopService vds, FullScreenTracker tracker, AppSettings settings,
         Func<long>? tickCount = null)
@@ -223,6 +224,14 @@ internal sealed class FullScreenManager
 
     private void RestoreCore(IntPtr hwnd) => RequestCleanup(hwnd, CleanupReason.Restore);
 
+    // An observation can be superseded by a new maximize. An explicit request
+    // from Toggle or Restore All must survive that change.
+    internal void RestoreObserved(TrackingEntry entry)
+    {
+        if (ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
+            RunOperation(() => RequestCleanup(entry.Hwnd, CleanupReason.ObservedRestore));
+    }
+
     public void HandleWindowDestroyed(IntPtr hwnd)
         => RunOperation(() => RequestCleanup(hwnd, CleanupReason.Destroyed));
 
@@ -252,8 +261,10 @@ internal sealed class FullScreenManager
     {
         var entry = _tracker.Get(hwnd);
         if (entry == null) return;
-        if (!_pendingCleanup.TryGetValue(hwnd, out var request)
-            || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
+        var request = _pendingCleanup.GetValueOrDefault(hwnd);
+        if (request != null && ReferenceEquals(request.Entry, entry)
+            && request.Reason == CleanupReason.Restore && reason == CleanupReason.ObservedRestore) return;
+        if (request == null || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
         {
             request = new CleanupRequest(entry, reason);
             _pendingCleanup[hwnd] = request;
@@ -261,30 +272,61 @@ internal sealed class FullScreenManager
         if (request.RetryAt <= _tickCount()) TryCompleteCleanup(request);
     }
 
-    private void TryCompleteCleanup(CleanupRequest request)
+    private bool CanRemove(CleanupRequest request)
     {
         var entry = request.Entry;
+        if (!ReferenceEquals(_pendingCleanup.GetValueOrDefault(entry.Hwnd), request)) return false;
         if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
         {
             _pendingCleanup.Remove(entry.Hwnd);
-            return;
+            return false;
         }
-        request.RetryAt = _tickCount() + 1000;
         bool alive = NativeMethods.MatchesWindow(entry.Identity);
         var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
         if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
             || (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground))
-            || (alive && NativeMethods.IsMoveSizeActive(entry.Identity))) return;
-        if (request.Reason == CleanupReason.Destroyed && alive) return;
-        if (request.Reason == CleanupReason.Hidden && alive && !IsHiddenCandidate(entry))
+            || (alive && NativeMethods.IsMoveSizeActive(entry.Identity))) return false;
+        if (!alive) return true;
+        if (request.Reason == CleanupReason.Destroyed) return false;
+        if (request.Reason == CleanupReason.Hidden && (NativeMethods.IsWindowVisible(entry.Hwnd)
+            || !NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint cloak) || cloak != 0))
+        {
+            _pendingCleanup.Remove(entry.Hwnd);
+            return false;
+        }
+        if (request.Reason == CleanupReason.ObservedRestore)
+        {
+            var current = NativeMethods.WINDOWPLACEMENT.Default;
+            if (!NativeMethods.GetWindowPlacement(entry.Hwnd, ref current)) return false;
+            if (current.showCmd == NativeMethods.SW_MAXIMIZE || !NativeMethods.IsWindowVisible(entry.Hwnd))
+            {
+                _pendingCleanup.Remove(entry.Hwnd);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void TryCompleteCleanup(CleanupRequest request)
+    {
+        var entry = request.Entry;
+        request.RetryAt = _tickCount() + 1000;
+        if (!CanRemove(request)) return;
+        if (request.Reason == CleanupReason.Hidden && NativeMethods.MatchesWindow(entry.Identity)
+            && !IsHiddenCandidate(entry))
         {
             // A show, minimize, or cloak change cancels the old hide decision.
             _pendingCleanup.Remove(entry.Hwnd);
             return;
         }
 
-        var currentBefore = _vds.GetCurrentDesktopId();
-        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId)) return;
+        // A posted cancellation can run while the Shell resolves either desktop.
+        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId, out var currentBefore,
+                () => CanRemove(request)))
+        {
+            request.RetryAt = _tickCount() + 1000;
+            return;
+        }
 
         // Commit only after removal succeeded (or a successful enumeration found
         // it already absent). Explorer restart may have invalidated this entry.
@@ -293,13 +335,14 @@ internal sealed class FullScreenManager
         try { Marshal.ReleaseComObject(entry.TempDesktop); }
         catch (Exception ex) { Trace.WriteLine($"FullScreenManager: Release failed: {ex}"); }
 
-        if (request.Reason != CleanupReason.Restore
+        if (request.Reason is not (CleanupReason.Restore or CleanupReason.ObservedRestore)
             || !NativeMethods.MatchesWindow(entry.Identity)
             || !NativeMethods.IsWindowVisible(entry.Hwnd) || NativeMethods.IsIconic(entry.Hwnd)) return;
 
         // A drag-to-restore already has the user's new rectangle. Do not overwrite it.
         var placement = NativeMethods.WINDOWPLACEMENT.Default;
-        if (NativeMethods.GetWindowPlacement(entry.Hwnd, ref placement)
+        if (request.Reason == CleanupReason.Restore
+            && NativeMethods.GetWindowPlacement(entry.Hwnd, ref placement)
             && placement.showCmd == NativeMethods.SW_MAXIMIZE)
         {
             placement = entry.OriginalPlacement;
