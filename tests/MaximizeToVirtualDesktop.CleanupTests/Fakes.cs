@@ -24,7 +24,11 @@ namespace MaximizeToVirtualDesktop
         internal static int Releases;
         public static int ReleaseComObject(object value) => ++Releases;
     }
-    internal sealed class AppSettings { public bool ShowSwitchPopup { get; set; } }
+    internal sealed class AppSettings
+    {
+        public bool ShowSwitchPopup { get; set; }
+        public bool AnimateDesktopSwitches { get; set; } = true;
+    }
     internal static class NotificationOverlay
     {
         public static void ShowNotification(string title, string text = "", IntPtr hwnd = default) { }
@@ -68,8 +72,10 @@ namespace MaximizeToVirtualDesktop
             w.Desktop = ((FakeDesktop)desktop).Id;
             return true;
         }
-        public bool SwitchToDesktop(IVirtualDesktop desktop)
+        public bool? LastSwitchAnimated { get; private set; }
+        public bool SwitchToDesktop(IVirtualDesktop desktop, bool animate)
         {
+            LastSwitchAnimated = animate;
             if (!SwitchSucceeds) return false;
             Current = ((FakeDesktop)desktop).Id;
             DuringSwitch?.Invoke();

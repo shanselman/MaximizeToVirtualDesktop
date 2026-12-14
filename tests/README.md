@@ -83,7 +83,10 @@ really quit, hide for 200 ms/3 seconds, or minimize. It logs its own HWND,
 PID/TID, visible/iconic/cloak state to a temp file. It never creates or deletes
 desktops itself. The three-second hide may intentionally exercise cleanup.
 
-The desktop switch skips the slide animation. A UI timer defers the maximize
+With Windows animations enabled, confirm the desktop slides by default. Uncheck
+**Settings → Behavior → Animate desktop switches**, click OK and verify the next
+switch is instant. Restart to check persistence. Reset Defaults should restore
+the slide. A UI timer defers the maximize
 only for windows that still need it.
 Shell calls remain synchronous, and a trigger click can still wait on a
 cross-process hit test. Compare input responsiveness on the same machine and

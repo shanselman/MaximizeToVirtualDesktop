@@ -335,8 +335,15 @@ Check(f.Tracker.Count == 1 && FormsTimer.Running.Count == 0 && NativeMethods.Sho
     "An elevated window is tracked without a delayed maximize");
 
 f = new Fixture(tracked: false);
+f.Settings.AnimateDesktopSwitches = false;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+Check(f.Vds.LastSwitchAnimated == false && f.Tracker.Count == 1,
+    "Opting out switches directly without losing desktop tracking");
+
+f = new Fixture(tracked: false);
 f.Manager.MaximizeToDesktop(f.Hwnd);
 var pending = f.Tracker.Get(f.Hwnd)!;
+Check(f.Vds.LastSwitchAnimated == true, "Maximize requests the native slide by default");
 var timer = FormsTimer.Running.Single();
 Check(TrackerPersistence.Saved.Single().TempDesktopId == pending.TempDesktopId
     && timer.Interval == 250 && f.Manager.IsMaximizePending(pending) && !f.Manager.IsBusy && NativeMethods.ShowCalls == 0,
@@ -483,6 +490,7 @@ internal sealed class Fixture
     public readonly VirtualDesktopService Vds = new();
     public readonly FullScreenTracker Tracker = new();
     public readonly FullScreenManager Manager;
+    public readonly AppSettings Settings = new();
     public long Now;
     public NativeMethods.Window Window => NativeMethods.Windows[Hwnd];
     public Fixture(bool tracked = true)
@@ -491,7 +499,7 @@ internal sealed class Fixture
         Vds.Desktops.UnionWith(new[] { Original, Other });
         Vds.Current = tracked ? Temp : Original;
         NativeMethods.Windows[Hwnd] = new NativeMethods.Window { Desktop = Vds.Current };
-        Manager = new(Vds, Tracker, new AppSettings(), () => Now);
+        Manager = new(Vds, Tracker, Settings, () => Now);
         if (tracked)
         {
             Vds.Desktops.Add(Temp);

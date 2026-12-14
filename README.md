@@ -16,13 +16,13 @@ When triggered, the foreground window is moved to a brand-new virtual desktop an
 The app runs in the system tray. Right-click the tray icon for options:
 - **Restore All** — brings all windows back and removes temp desktops
 - **How to Use** — shows usage instructions
-- **Settings** — configure hotkeys and whether switch popups are shown
+- **Settings** — configure hotkeys and switch popups. To skip the Windows slide animation, uncheck **Behavior → Animate desktop switches**.
 - **Check for Updates** — checks for new releases on GitHub
 - **Exit** — restores all windows, then exits
 
 ## How It Works
 
-1. **Maximize** — moves the selected window to its own `[MVD]` desktop, switches without the slide animation, then maximizes it if needed. Windows and apps pinned to all desktops stay put. Unpin them in Task View first.
+1. **Maximize** — moves the selected window to its own `[MVD]` desktop, switches with the Windows slide animation by default, then maximizes it if needed. Windows and apps pinned to all desktops stay put. Unpin them in Task View first.
 2. **Auto-restore on un-maximize** — if you restore/un-maximize a tracked window, it's automatically sent back to its original desktop and the temp desktop is cleaned up.
 3. **Auto-restore on close** — closing a tracked window triggers the same cleanup.
 4. **Toggle** — pressing the hotkey on an already-tracked window restores it.

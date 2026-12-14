@@ -192,13 +192,16 @@ internal sealed class VirtualDesktopService : IDisposable
         }
     }
 
-    public bool SwitchToDesktop(IVirtualDesktop desktop)
+    public bool SwitchToDesktop(IVirtualDesktop desktop, bool animate)
     {
         try
         {
             // Do not join our input queue to Explorer or the foreground application.
             // A cosmetic focus workaround must not couple their responsiveness to ours.
-            _managerInternal!.SwitchDesktop(desktop);
+            if (animate)
+                _managerInternal!.SwitchDesktopWithAnimation(desktop);
+            else
+                _managerInternal!.SwitchDesktop(desktop);
 
             Trace.WriteLine("VirtualDesktopService: Switched desktop");
             return true;

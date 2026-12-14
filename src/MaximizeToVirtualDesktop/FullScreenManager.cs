@@ -141,7 +141,7 @@ internal sealed class FullScreenManager
         }
 
         // 6. Switch to the new desktop
-        if (!_vds.SwitchToDesktop(tempDesktop))
+        if (!_vds.SwitchToDesktop(tempDesktop, _settings.AnimateDesktopSwitches))
         {
             Trace.WriteLine("FullScreenManager: Failed to switch desktop, rolling back.");
             var origDesktop = _vds.FindDesktop(originalDesktopId.Value);
