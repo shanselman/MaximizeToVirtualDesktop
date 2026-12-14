@@ -155,7 +155,7 @@ internal interface IApplicationView
     int SetPosition(ref IntPtr position);
     int InsertAfterWindow(IntPtr hwnd);
     int GetExtendedFramePosition(out Rect rect);
-    int GetAppUserModelId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    void GetAppUserModelId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     int SetAppUserModelId(string id);
     int IsEqualByAppUserModelId(string id, out int result);
     int GetViewState(out uint state);
@@ -188,7 +188,7 @@ internal interface IApplicationViewCollection
     int GetViews(out IObjectArray array);
     int GetViewsByZOrder(out IObjectArray array);
     int GetViewsByAppUserModelId(string id, out IObjectArray array);
-    int GetViewForHwnd(IntPtr hwnd, out IApplicationView view);
+    void GetViewForHwnd(IntPtr hwnd, out IApplicationView view);
     int GetViewForApplication(object application, out IApplicationView view);
     int GetViewForAppUserModelId(string id, out IApplicationView view);
     int GetViewInFocus(out IntPtr view);
@@ -204,7 +204,7 @@ internal interface IApplicationViewCollection
 [Guid("4CE81583-1E4C-4632-A621-07A53543148F")]
 internal interface IVirtualDesktopPinnedApps
 {
-    bool IsAppIdPinned(string appId);
+    bool IsAppIdPinned([MarshalAs(UnmanagedType.LPWStr)] string appId);
     void PinAppID(string appId);
     void UnpinAppID(string appId);
     bool IsViewPinned(IApplicationView applicationView);

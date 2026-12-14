@@ -151,40 +151,12 @@ internal sealed class VirtualDesktopService : IDisposable
                 _manager!.MoveWindowToDesktop(hwnd, ref desktopId);
             }
 
-            Trace.WriteLine($"VirtualDesktopService: Moved window {hwnd} to desktop {desktop.GetId()}");
+            Trace.WriteLine($"VirtualDesktopService: Moved window {hwnd}");
             return true;
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"VirtualDesktopService: MoveWindowToDesktop failed for hwnd={hwnd}: {ex.GetType().Name}: {ex.Message}");
-            if (view != null) { Marshal.ReleaseComObject(view); view = null; }
-
-            // Second attempt: try main window of the process
-            IApplicationView? fallbackView = null;
-            try
-            {
-                NativeMethods.GetWindowThreadProcessId(hwnd, out int processId);
-                using var process = Process.GetProcessById(processId);
-                if (process.MainWindowHandle != IntPtr.Zero && process.MainWindowHandle != hwnd)
-                {
-                    _viewCollection?.GetViewForHwnd(process.MainWindowHandle, out fallbackView);
-                    if (fallbackView != null)
-                    {
-                        _managerInternal!.MoveViewToDesktop(fallbackView, desktop);
-                        Trace.WriteLine($"VirtualDesktopService: Moved main window instead for process {processId}");
-                        return true;
-                    }
-                }
-            }
-            catch (Exception ex2)
-            {
-                Trace.WriteLine($"VirtualDesktopService: Fallback move also failed: {ex2.Message}");
-            }
-            finally
-            {
-                if (fallbackView != null) Marshal.ReleaseComObject(fallbackView);
-            }
-
             return false;
         }
         finally
@@ -199,7 +171,7 @@ internal sealed class VirtualDesktopService : IDisposable
         {
             _managerInternal!.SwitchDesktop(desktop);
 
-            Trace.WriteLine($"VirtualDesktopService: Switched to desktop {desktop.GetId()}");
+            Trace.WriteLine("VirtualDesktopService: Switched desktops.");
             return true;
         }
         catch (Exception ex)
@@ -212,12 +184,18 @@ internal sealed class VirtualDesktopService : IDisposable
     /// <summary>
     /// Removes a virtual desktop. Windows on it move to the fallback desktop.
     /// </summary>
-    public bool RemoveDesktop(IVirtualDesktop desktop)
+    public bool RemoveDesktop(IVirtualDesktop desktop, IVirtualDesktop? original = null)
     {
         IVirtualDesktop? current = null;
         IVirtualDesktop? adjacent = null;
         try
         {
+            if (original != null)
+            {
+                _managerInternal!.RemoveDesktop(desktop, original);
+                return true;
+            }
+
             // Find a fallback desktop (the current one, or adjacent)
             current = _managerInternal!.GetCurrentDesktop();
             IVirtualDesktop fallback;
@@ -243,7 +221,7 @@ internal sealed class VirtualDesktopService : IDisposable
             }
 
             _managerInternal.RemoveDesktop(desktop, fallback);
-            Trace.WriteLine($"VirtualDesktopService: Removed desktop {desktop.GetId()}");
+            Trace.WriteLine("VirtualDesktopService: Removed desktop.");
             return true;
         }
         catch (Exception ex)
@@ -294,21 +272,25 @@ internal sealed class VirtualDesktopService : IDisposable
     }
 
     /// <summary>
-    /// Returns true if the window's view is pinned to all virtual desktops.
+    /// Null means the shell could not verify pin state.
     /// </summary>
-    public bool IsWindowPinned(IntPtr hwnd)
+    public bool? IsWindowPinned(IntPtr hwnd, bool includeApp = false)
     {
         IApplicationView? view = null;
         try
         {
-            if (_pinnedApps == null || _viewCollection == null) return false;
+            if (_pinnedApps == null || _viewCollection == null) return null;
             _viewCollection.GetViewForHwnd(hwnd, out view);
-            return view != null && _pinnedApps.IsViewPinned(view);
+            if (view == null) return null;
+            if (_pinnedApps.IsViewPinned(view)) return true;
+            if (!includeApp) return false;
+            view.GetAppUserModelId(out var appId);
+            return !string.IsNullOrEmpty(appId) && _pinnedApps.IsAppIdPinned(appId);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"VirtualDesktopService: IsWindowPinned failed: {ex.Message}");
-            return false;
+            return null;
         }
         finally
         {

@@ -78,8 +78,6 @@ internal static partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsIconic(IntPtr hWnd);
 
-    internal const int VK_LBUTTON = 0x01;
-
     [DllImport("kernel32.dll")]
     internal static extern uint GetCurrentThreadId();
 
@@ -224,6 +222,7 @@ internal static partial class NativeMethods
     internal const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     internal const uint EVENT_OBJECT_DESTROY = 0x8001;
     internal const uint EVENT_OBJECT_HIDE = 0x8003;
+    internal const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
     internal const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
     internal const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
 

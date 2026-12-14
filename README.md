@@ -22,9 +22,9 @@ The app runs in the system tray. Right-click the tray icon for options:
 
 ## How It Works
 
-1. **Maximize** — creates a new virtual desktop, moves the window there, switches to it, and maximizes the window. The desktop is named `[MVD] ProcessName` so you can identify it in Task View.
-2. **Auto-restore on un-maximize** — if you restore/un-maximize a tracked window, it's automatically sent back to its original desktop and the temp desktop is cleaned up.
-3. **Auto-restore on close** — closing a tracked window triggers the same cleanup.
+1. **Maximize** — maximizes the selected window and moves it to a new `[MVD]` desktop. If the window or app is pinned to all desktops, unpin it in Task View first. The app never changes pins automatically.
+2. **Auto-restore on un-maximize** — double-clicking the title bar or finishing a drag returns the window to its original desktop. Minimizing also returns it, still minimized.
+3. **Auto-restore on close** — closing a tracked window or hiding it to the tray removes its temporary desktop. Hidden windows stay hidden. Failed desktop removals are retried every 30 seconds, without moving another window from the same process.
 4. **Toggle** — pressing the hotkey on an already-tracked window restores it.
 5. **Crash recovery** — if the app is killed or crashes, orphaned desktops are automatically cleaned up on next launch.
 
@@ -47,7 +47,7 @@ Shift+Click works wherever Windows 11 Snap Layouts works — apps that correctly
 | Visual Studio | ✅ |
 | Apps with fully custom title bars | ❌ (use hotkey) |
 
-The hotkey **always** works, regardless of the window type.
+The hotkey does not require a standard title bar.
 
 ## Building
 

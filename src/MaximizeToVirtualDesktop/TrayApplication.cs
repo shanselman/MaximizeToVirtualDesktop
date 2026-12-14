@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using MaximizeToVirtualDesktop.Interop;
 using Updatum;
 
@@ -129,9 +128,6 @@ internal sealed class TrayApplication : Form
         // Register for Explorer restart notification
         _shellRestartMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
 
-        // Recover orphaned desktops from a previous crash
-        RecoverOrphanedDesktops();
-
         // Start monitoring
         StartMonitoring();
 
@@ -146,6 +142,8 @@ internal sealed class TrayApplication : Form
 
     private void StartMonitoring()
     {
+        _tracker.LoadCleanup();
+        _manager.CleanupStaleEntries();
         _monitor.Start();
         _mouseHook.Install();
         _cleanupTimer.Start();
@@ -193,8 +191,7 @@ internal sealed class TrayApplication : Form
         {
             Trace.WriteLine("TrayApplication: Explorer restarted, reinitializing COM...");
 
-            // Windows destroys all virtual desktops on Explorer restart —
-            // our tracked COM refs are now stale and must be released.
+            _manager.CancelPending();
             _tracker.ClearAll();
 
             if (_vds.Reinitialize() && !_comInitialized)
@@ -567,28 +564,6 @@ internal sealed class TrayApplication : Form
         return $"0x{vk:X2}";
     }
 
-    private void RecoverOrphanedDesktops()
-    {
-        var persisted = TrackerPersistence.Load();
-        if (persisted.Count == 0) return;
-
-        Trace.WriteLine($"TrayApplication: Found {persisted.Count} orphaned desktop(s) from previous session.");
-
-        foreach (var entry in persisted)
-        {
-            var desktop = _vds.FindDesktop(entry.TempDesktopId);
-            if (desktop != null)
-            {
-                Trace.WriteLine($"TrayApplication: Removing orphaned desktop {entry.TempDesktopId} ({entry.ProcessName ?? "unknown"})");
-                _vds.RemoveDesktop(desktop);
-                Marshal.ReleaseComObject(desktop);
-            }
-        }
-
-        TrackerPersistence.Delete();
-        Trace.WriteLine("TrayApplication: Orphaned desktop recovery complete.");
-    }
-
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         Trace.WriteLine("TrayApplication: Shutting down...");
@@ -607,6 +582,7 @@ internal sealed class TrayApplication : Form
         NativeMethods.UnregisterHotKey(Handle, HOTKEY_PIN_ID);
         _mouseHook.Dispose();
         _monitor.Dispose();
+        _manager.Dispose();
         _vds.Dispose();
 
         _trayIcon.Visible = false;

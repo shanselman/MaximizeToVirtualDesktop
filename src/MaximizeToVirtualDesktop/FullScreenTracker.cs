@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using MaximizeToVirtualDesktop.Interop;
 
 namespace MaximizeToVirtualDesktop;
@@ -8,7 +7,7 @@ internal sealed record TrackingEntry(
     IntPtr Hwnd,
     Guid OriginalDesktopId,
     Guid TempDesktopId,
-    IVirtualDesktop TempDesktop,
+    int ProcessId,
     string? ProcessName,
     NativeMethods.WINDOWPLACEMENT OriginalPlacement);
 
@@ -20,6 +19,7 @@ internal sealed record TrackingEntry(
 internal sealed class FullScreenTracker
 {
     private readonly Dictionary<IntPtr, TrackingEntry> _entries = new();
+    private readonly Dictionary<Guid, TrackerPersistence.PersistedEntry> _cleanup = new();
     private readonly object _lock = new();
 
     public bool IsTracked(IntPtr hwnd)
@@ -32,49 +32,59 @@ internal sealed class FullScreenTracker
         lock (_lock) return _entries.GetValueOrDefault(hwnd);
     }
 
-    public void Track(IntPtr hwnd, Guid originalDesktopId, Guid tempDesktopId,
-        IVirtualDesktop tempDesktop, string? processName,
-        NativeMethods.WINDOWPLACEMENT originalPlacement)
+    public void Track(TrackingEntry entry)
     {
         lock (_lock)
         {
-            _entries[hwnd] = new TrackingEntry(hwnd, originalDesktopId, tempDesktopId,
-                tempDesktop, processName, originalPlacement);
-            Trace.WriteLine($"FullScreenTracker: Now tracking {hwnd} (total: {_entries.Count})");
+            _entries.Add(entry.Hwnd, entry);
         }
         PersistToDisk();
     }
 
-    public TrackingEntry? Untrack(IntPtr hwnd)
+    public static TrackerPersistence.PersistedEntry Snapshot(TrackingEntry entry) =>
+        new(entry.TempDesktopId, entry.ProcessName, DateTime.UtcNow, entry.OriginalDesktopId);
+
+    // A destroyed HWND can be reused before desktop removal succeeds.
+    public TrackerPersistence.PersistedEntry QueueCleanup(TrackingEntry entry)
     {
-        TrackingEntry? entry;
+        var pending = Snapshot(entry);
         lock (_lock)
         {
-            if (_entries.Remove(hwnd, out entry))
-            {
-                Trace.WriteLine($"FullScreenTracker: Untracked {hwnd} (total: {_entries.Count})");
-            }
-            else
-            {
-                return null;
-            }
+            if (ReferenceEquals(_entries.GetValueOrDefault(entry.Hwnd), entry)) _entries.Remove(entry.Hwnd);
+            _cleanup[entry.TempDesktopId] = pending;
         }
         PersistToDisk();
-        return entry;
+        return pending;
     }
 
-    /// <summary>
-    /// Clear all entries, releasing COM references. Called when Explorer restarts
-    /// (Windows destroys all virtual desktops, making our tracked refs stale).
-    /// </summary>
+    public void LoadCleanup()
+    {
+        lock (_lock)
+            foreach (var entry in TrackerPersistence.Load())
+                _cleanup[entry.TempDesktopId] = entry;
+    }
+
+    public IReadOnlyList<TrackerPersistence.PersistedEntry> PendingCleanup()
+    {
+        lock (_lock) return _cleanup.Values.ToList();
+    }
+
+    public void CompleteCleanup(Guid id)
+    {
+        lock (_lock)
+        {
+            _cleanup.Remove(id);
+            var active = _entries.Values.FirstOrDefault(e => e.TempDesktopId == id);
+            if (active != null) _entries.Remove(active.Hwnd);
+        }
+        PersistToDisk();
+    }
+
     public void ClearAll()
     {
         lock (_lock)
         {
-            foreach (var entry in _entries.Values)
-            {
-                try { Marshal.ReleaseComObject(entry.TempDesktop); } catch { }
-            }
+            _cleanup.Clear();
             var count = _entries.Count;
             _entries.Clear();
             Trace.WriteLine($"FullScreenTracker: Cleared {count} stale entries (Explorer restart).");
@@ -88,17 +98,6 @@ internal sealed class FullScreenTracker
         lock (_lock) return _entries.Values.ToList();
     }
 
-    /// <summary>Returns tracked window handles whose windows no longer exist.</summary>
-    public IReadOnlyList<IntPtr> GetStaleHandles()
-    {
-        lock (_lock)
-        {
-            return _entries.Keys
-                .Where(hwnd => !NativeMethods.IsWindow(hwnd))
-                .ToList();
-        }
-    }
-
     public int Count
     {
         get { lock (_lock) return _entries.Count; }
@@ -109,8 +108,7 @@ internal sealed class FullScreenTracker
         List<TrackerPersistence.PersistedEntry> snapshot;
         lock (_lock)
         {
-            snapshot = _entries.Values.Select(e =>
-                new TrackerPersistence.PersistedEntry(e.TempDesktopId, e.ProcessName, DateTime.UtcNow)).ToList();
+            snapshot = _entries.Values.Select(Snapshot).Concat(_cleanup.Values).ToList();
         }
         TrackerPersistence.Save(snapshot);
     }

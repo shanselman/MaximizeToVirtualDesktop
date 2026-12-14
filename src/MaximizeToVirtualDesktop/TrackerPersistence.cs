@@ -15,7 +15,8 @@ internal static class TrackerPersistence
 
     private static readonly object _fileLock = new();
 
-    internal record PersistedEntry(Guid TempDesktopId, string? ProcessName, DateTime CreatedAt);
+    internal record PersistedEntry(Guid TempDesktopId, string? ProcessName, DateTime CreatedAt,
+        Guid? OriginalDesktopId = null);
 
     public static void Save(List<PersistedEntry> entries)
     {
