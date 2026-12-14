@@ -22,7 +22,7 @@ The app runs in the system tray. Right-click the tray icon for options:
 
 ## How It Works
 
-1. **Maximize** — creates a new virtual desktop, moves the window there, switches to it, and maximizes the window. The desktop is named `[MVD] ProcessName` so you can identify it in Task View.
+1. **Maximize** — moves the selected window to its own `[MVD]` desktop, switches without the slide animation, then maximizes it if needed. Windows and apps pinned to all desktops stay put. Unpin them in Task View first.
 2. **Auto-restore on un-maximize** — if you restore/un-maximize a tracked window, it's automatically sent back to its original desktop and the temp desktop is cleaned up.
 3. **Auto-restore on close** — closing a tracked window triggers the same cleanup.
 4. **Toggle** — pressing the hotkey on an already-tracked window restores it.

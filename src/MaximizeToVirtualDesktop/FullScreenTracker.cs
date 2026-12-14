@@ -5,12 +5,15 @@ using MaximizeToVirtualDesktop.Interop;
 namespace MaximizeToVirtualDesktop;
 
 internal sealed record TrackingEntry(
-    IntPtr Hwnd,
+    WindowIdentity Identity,
     Guid OriginalDesktopId,
     Guid TempDesktopId,
     IVirtualDesktop TempDesktop,
     string? ProcessName,
-    NativeMethods.WINDOWPLACEMENT OriginalPlacement);
+    NativeMethods.WINDOWPLACEMENT OriginalPlacement)
+{
+    public IntPtr Hwnd => Identity.Hwnd;
+}
 
 /// <summary>
 /// Thread-safe tracker for windows we've sent to virtual desktops.
@@ -21,6 +24,8 @@ internal sealed class FullScreenTracker
 {
     private readonly Dictionary<IntPtr, TrackingEntry> _entries = new();
     private readonly object _lock = new();
+    private int _removalBatchDepth;
+    private bool _removalsPending;
 
     public bool IsTracked(IntPtr hwnd)
     {
@@ -32,35 +37,46 @@ internal sealed class FullScreenTracker
         lock (_lock) return _entries.GetValueOrDefault(hwnd);
     }
 
-    public void Track(IntPtr hwnd, Guid originalDesktopId, Guid tempDesktopId,
-        IVirtualDesktop tempDesktop, string? processName,
-        NativeMethods.WINDOWPLACEMENT originalPlacement)
+    public void Track(TrackingEntry entry)
     {
         lock (_lock)
         {
-            _entries[hwnd] = new TrackingEntry(hwnd, originalDesktopId, tempDesktopId,
-                tempDesktop, processName, originalPlacement);
-            Trace.WriteLine($"FullScreenTracker: Now tracking {hwnd} (total: {_entries.Count})");
+            _entries[entry.Hwnd] = entry;
+            Trace.WriteLine($"FullScreenTracker: Now tracking {entry.Hwnd} (total: {_entries.Count})");
         }
+        // Always save new ownership immediately, even during a batch.
         PersistToDisk();
     }
 
-    public TrackingEntry? Untrack(IntPtr hwnd)
+    // A crash during Restore All can leave already-removed IDs in the file.
+    // Recovery checks existence. It must never lose an ID that we still own.
+    internal void BatchRemovals(Action remove)
     {
-        TrackingEntry? entry;
+        lock (_lock) _removalBatchDepth++;
+        try { remove(); }
+        finally
+        {
+            bool flush;
+            lock (_lock) flush = --_removalBatchDepth == 0 && _removalsPending;
+            if (flush) PersistToDisk();
+        }
+    }
+
+    public bool TryUntrack(TrackingEntry expected)
+    {
         lock (_lock)
         {
-            if (_entries.Remove(hwnd, out entry))
+            if (!_entries.TryGetValue(expected.Hwnd, out var current)
+                || !ReferenceEquals(current, expected)) return false;
+            _entries.Remove(expected.Hwnd);
+            if (_removalBatchDepth > 0)
             {
-                Trace.WriteLine($"FullScreenTracker: Untracked {hwnd} (total: {_entries.Count})");
-            }
-            else
-            {
-                return null;
+                _removalsPending = true;
+                return true;
             }
         }
         PersistToDisk();
-        return entry;
+        return true;
     }
 
     /// <summary>
@@ -77,6 +93,7 @@ internal sealed class FullScreenTracker
             }
             var count = _entries.Count;
             _entries.Clear();
+            _removalsPending = false;
             Trace.WriteLine($"FullScreenTracker: Cleared {count} stale entries (Explorer restart).");
         }
         TrackerPersistence.Delete();
@@ -85,18 +102,7 @@ internal sealed class FullScreenTracker
     /// <summary>Returns all tracked entries (snapshot).</summary>
     public IReadOnlyList<TrackingEntry> GetAll()
     {
-        lock (_lock) return _entries.Values.ToList();
-    }
-
-    /// <summary>Returns tracked window handles whose windows no longer exist.</summary>
-    public IReadOnlyList<IntPtr> GetStaleHandles()
-    {
-        lock (_lock)
-        {
-            return _entries.Keys
-                .Where(hwnd => !NativeMethods.IsWindow(hwnd))
-                .ToList();
-        }
+        lock (_lock) return _entries.Values.ToArray();
     }
 
     public int Count
@@ -109,8 +115,11 @@ internal sealed class FullScreenTracker
         List<TrackerPersistence.PersistedEntry> snapshot;
         lock (_lock)
         {
-            snapshot = _entries.Values.Select(e =>
-                new TrackerPersistence.PersistedEntry(e.TempDesktopId, e.ProcessName, DateTime.UtcNow)).ToList();
+            _removalsPending = false;
+            snapshot = new(_entries.Count);
+            var now = DateTime.UtcNow;
+            foreach (var entry in _entries.Values)
+                snapshot.Add(new(entry.TempDesktopId, entry.ProcessName, now));
         }
         TrackerPersistence.Save(snapshot);
     }

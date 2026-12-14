@@ -16,8 +16,27 @@ internal sealed class VirtualDesktopService : IDisposable
     private IVirtualDesktopPinnedApps? _pinnedApps;
     private int _buildNumber;
     private bool _disposed;
+    private readonly Dictionary<string, (int Error, Guid? Target, long Next, int Skipped)> _failures = new();
 
     public bool IsInitialized => _managerInternal != null && _manager != null;
+
+    // A hidden window can fail the same query on every scan. Trace.AutoFlush
+    // otherwise turns each failure into a synchronous write on the UI thread.
+    private void LogFailure(string operation, Exception error, Guid? target = null)
+    {
+        long now = Environment.TickCount64;
+        if (_failures.TryGetValue(operation, out var last)
+            && last.Error == error.HResult && last.Target == target && now < last.Next)
+        {
+            _failures[operation] = (last.Error, target, last.Next, last.Skipped + 1);
+            return;
+        }
+        _failures[operation] = (error.HResult, target, now + 30_000, 0);
+        string subject = target.HasValue ? $" for {target}" : "";
+        string repeats = last.Skipped == 0 ? "" : $" ({last.Skipped} repeated failures suppressed)";
+        Trace.WriteLine($"VirtualDesktopService: {operation} failed{subject}: {error.GetType().Name} "
+            + $"(0x{error.HResult:X8}): {error.Message}{repeats}");
+    }
 
     public bool Initialize(int windowsBuildNumber)
     {
@@ -80,6 +99,17 @@ internal sealed class VirtualDesktopService : IDisposable
     public Guid? GetCurrentDesktopId()
     {
         IVirtualDesktop? desktop = null;
+        try { return GetCurrentDesktopId(out desktop); }
+        finally
+        {
+            if (desktop != null) Marshal.ReleaseComObject(desktop);
+        }
+    }
+
+    // The caller owns the returned COM reference even when GetId fails.
+    private Guid? GetCurrentDesktopId(out IVirtualDesktop? desktop)
+    {
+        desktop = null;
         try
         {
             desktop = _managerInternal?.GetCurrentDesktop();
@@ -87,12 +117,8 @@ internal sealed class VirtualDesktopService : IDisposable
         }
         catch (Exception ex)
         {
-            Trace.WriteLine($"VirtualDesktopService: GetCurrentDesktopId failed: {ex.Message}");
+            LogFailure(nameof(GetCurrentDesktopId), ex);
             return null;
-        }
-        finally
-        {
-            if (desktop != null) Marshal.ReleaseComObject(desktop);
         }
     }
 
@@ -104,7 +130,7 @@ internal sealed class VirtualDesktopService : IDisposable
         }
         catch (Exception ex)
         {
-            Trace.WriteLine($"VirtualDesktopService: GetDesktopIdForWindow failed: {ex.Message}");
+            LogFailure(nameof(GetDesktopIdForWindow), ex);
             return null;
         }
     }
@@ -151,40 +177,13 @@ internal sealed class VirtualDesktopService : IDisposable
                 _manager!.MoveWindowToDesktop(hwnd, ref desktopId);
             }
 
-            Trace.WriteLine($"VirtualDesktopService: Moved window {hwnd} to desktop {desktop.GetId()}");
+            Trace.WriteLine($"VirtualDesktopService: Moved window {hwnd}");
             return true;
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"VirtualDesktopService: MoveWindowToDesktop failed for hwnd={hwnd}: {ex.GetType().Name}: {ex.Message}");
-            if (view != null) { Marshal.ReleaseComObject(view); view = null; }
-
-            // Second attempt: try main window of the process
-            IApplicationView? fallbackView = null;
-            try
-            {
-                NativeMethods.GetWindowThreadProcessId(hwnd, out int processId);
-                using var process = Process.GetProcessById(processId);
-                if (process.MainWindowHandle != IntPtr.Zero && process.MainWindowHandle != hwnd)
-                {
-                    _viewCollection?.GetViewForHwnd(process.MainWindowHandle, out fallbackView);
-                    if (fallbackView != null)
-                    {
-                        _managerInternal!.MoveViewToDesktop(fallbackView, desktop);
-                        Trace.WriteLine($"VirtualDesktopService: Moved main window instead for process {processId}");
-                        return true;
-                    }
-                }
-            }
-            catch (Exception ex2)
-            {
-                Trace.WriteLine($"VirtualDesktopService: Fallback move also failed: {ex2.Message}");
-            }
-            finally
-            {
-                if (fallbackView != null) Marshal.ReleaseComObject(fallbackView);
-            }
-
+            // Never move a different HWND and report success for the requested one.
             return false;
         }
         finally
@@ -197,29 +196,11 @@ internal sealed class VirtualDesktopService : IDisposable
     {
         try
         {
-            // Activate the taskbar to prevent flashing icons (from MScholtes)
-            var taskbarHwnd = NativeMethods.FindWindow("Shell_TrayWnd", null);
-            if (taskbarHwnd != IntPtr.Zero)
-            {
-                NativeMethods.GetWindowThreadProcessId(taskbarHwnd, out _);
-                var foregroundHwnd = NativeMethods.GetForegroundWindow();
-                uint desktopThreadId = NativeMethods.GetWindowThreadProcessId(taskbarHwnd, out _);
-                uint foregroundThreadId = NativeMethods.GetWindowThreadProcessId(foregroundHwnd, out _);
-                uint currentThreadId = NativeMethods.GetCurrentThreadId();
+            // Do not join our input queue to Explorer or the foreground application.
+            // A cosmetic focus workaround must not couple their responsiveness to ours.
+            _managerInternal!.SwitchDesktop(desktop);
 
-                if (desktopThreadId != 0 && foregroundThreadId != 0 && foregroundThreadId != currentThreadId)
-                {
-                    NativeMethods.AttachThreadInput(desktopThreadId, currentThreadId, true);
-                    NativeMethods.AttachThreadInput(foregroundThreadId, currentThreadId, true);
-                    NativeMethods.SetForegroundWindow(taskbarHwnd);
-                    NativeMethods.AttachThreadInput(foregroundThreadId, currentThreadId, false);
-                    NativeMethods.AttachThreadInput(desktopThreadId, currentThreadId, false);
-                }
-            }
-
-            _managerInternal!.SwitchDesktopWithAnimation(desktop);
-
-            Trace.WriteLine($"VirtualDesktopService: Switched to desktop {desktop.GetId()}");
+            Trace.WriteLine("VirtualDesktopService: Switched desktop");
             return true;
         }
         catch (Exception ex)
@@ -242,7 +223,8 @@ internal sealed class VirtualDesktopService : IDisposable
             current = _managerInternal!.GetCurrentDesktop();
             IVirtualDesktop fallback;
 
-            if (current.GetId() == desktop.GetId())
+            var targetId = desktop.GetId();
+            if (current.GetId() == targetId)
             {
                 // We're removing the current desktop — find an adjacent one
                 int hr = _managerInternal.GetAdjacentDesktop(desktop, 3, out fallback); // 3 = Left
@@ -262,8 +244,8 @@ internal sealed class VirtualDesktopService : IDisposable
                 fallback = current;
             }
 
-            _managerInternal.RemoveDesktop(desktop, fallback);
-            Trace.WriteLine($"VirtualDesktopService: Removed desktop {desktop.GetId()}");
+            _managerInternal!.RemoveDesktop(desktop, fallback);
+            Trace.WriteLine($"VirtualDesktopService: Removed desktop {targetId}");
             return true;
         }
         catch (Exception ex)
@@ -274,6 +256,112 @@ internal sealed class VirtualDesktopService : IDisposable
         finally
         {
             if (adjacent != null) Marshal.ReleaseComObject(adjacent);
+            if (current != null) Marshal.ReleaseComObject(current);
+        }
+    }
+
+    public bool TryGetDesktopIds(out IReadOnlyList<Guid> ids)
+    {
+        ids = Array.Empty<Guid>();
+        IObjectArray? desktops = null;
+        try
+        {
+            _managerInternal!.GetDesktops(out desktops);
+            desktops.GetCount(out int count);
+            var result = new List<Guid>(count);
+            var iid = typeof(IVirtualDesktop).GUID;
+            for (int i = 0; i < count; i++)
+            {
+                desktops.GetAt(i, ref iid, out object item);
+                try { result.Add(((IVirtualDesktop)item).GetId()); }
+                finally { Marshal.ReleaseComObject(item); }
+            }
+            if (result.Count == 0) return false;
+            ids = result;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogFailure(nameof(TryGetDesktopIds), ex);
+            return false;
+        }
+        finally
+        {
+            if (desktops != null) Marshal.ReleaseComObject(desktops);
+        }
+    }
+
+    /// <summary>
+    /// Remove an owned desktop using freshly resolved IDs and an explicit fallback.
+    /// A failed enumeration is not evidence that the desktop has been deleted.
+    /// </summary>
+    public bool RemoveDesktop(Guid desktopId, Guid preferredFallbackId, out Guid? currentBefore,
+        Func<bool>? canRemove = null)
+    {
+        currentBefore = null;
+        var manager = _managerInternal;
+        if (manager == null) return false;
+        IVirtualDesktop? current = null;
+        IVirtualDesktop? targetLookup = null;
+        IVirtualDesktop? fallbackLookup = null;
+        try
+        {
+            if (GetCurrentDesktopId(out current) is not { } currentId)
+                return TryGetDesktopIds(out var remaining) && !remaining.Contains(desktopId);
+
+            // Usually the current desktop is either the target or the fallback.
+            // Borrow it in that role and track only separately acquired COM refs.
+            IVirtualDesktop? Resolve(Guid id, out IVirtualDesktop? lookup)
+            {
+                lookup = null;
+                if (id == currentId) return current;
+                lookup = FindDesktop(id);
+                return lookup;
+            }
+
+            var desktop = Resolve(desktopId, out targetLookup);
+            var selectedId = preferredFallbackId;
+            IVirtualDesktop? fallback = null;
+            if (desktop != null && selectedId != desktopId)
+                fallback = Resolve(selectedId, out fallbackLookup);
+
+            if (desktop == null || fallback == null)
+            {
+                // A failed lookup can be transient. Only a complete enumeration
+                // can retire an absent target or select an alternative fallback.
+                if (!TryGetDesktopIds(out var ids)) return false;
+                if (!ids.Contains(desktopId)) return true;
+                var id = DesktopCleanupPolicy.SelectFallback(ids, desktopId,
+                    preferredFallbackId, currentId);
+                if (id == null) return false;
+                selectedId = id.Value;
+                desktop ??= Resolve(desktopId, out targetLookup);
+                fallback = Resolve(selectedId, out fallbackLookup);
+            }
+
+            if (selectedId == desktopId || desktop == null || fallback == null
+                || (targetLookup != null && targetLookup.GetId() != desktopId)
+                || (fallbackLookup != null && fallbackLookup.GetId() != selectedId)) return false;
+
+            // Shell migrates this desktop's views to the fallback. A hidden tray
+            // window need not expose a movable IApplicationView to our process.
+            // COM calls above may have pumped messages, invalidating this decision.
+            if (canRemove != null && !canRemove()) return false;
+            if (!ReferenceEquals(_managerInternal, manager)) return false;
+            currentBefore = currentId;
+            manager.RemoveDesktop(desktop, fallback);
+            Trace.WriteLine($"VirtualDesktopService: Removed {desktopId}; fallback={selectedId}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogFailure("Cleanup", ex, desktopId);
+            return false;
+        }
+        finally
+        {
+            if (fallbackLookup != null) Marshal.ReleaseComObject(fallbackLookup);
+            if (targetLookup != null) Marshal.ReleaseComObject(targetLookup);
             if (current != null) Marshal.ReleaseComObject(current);
         }
     }
@@ -308,27 +396,31 @@ internal sealed class VirtualDesktopService : IDisposable
         }
         catch (Exception ex)
         {
-            Trace.WriteLine($"VirtualDesktopService: FindDesktop failed: {ex.Message}");
+            LogFailure(nameof(FindDesktop), ex);
             return null;
         }
     }
 
     /// <summary>
-    /// Returns true if the window's view is pinned to all virtual desktops.
+    /// Null means the Shell could not verify pin state.
     /// </summary>
-    public bool IsWindowPinned(IntPtr hwnd)
+    public bool? IsWindowPinned(IntPtr hwnd, bool includeApp = false)
     {
         IApplicationView? view = null;
         try
         {
-            if (_pinnedApps == null || _viewCollection == null) return false;
+            if (_pinnedApps == null || _viewCollection == null) return null;
             _viewCollection.GetViewForHwnd(hwnd, out view);
-            return view != null && _pinnedApps.IsViewPinned(view);
+            if (view == null) return null;
+            if (_pinnedApps.IsViewPinned(view)) return true;
+            if (!includeApp) return false;
+            view.GetAppUserModelId(out var appId);
+            return !string.IsNullOrEmpty(appId) && _pinnedApps.IsAppIdPinned(appId);
         }
         catch (Exception ex)
         {
-            Trace.WriteLine($"VirtualDesktopService: IsWindowPinned failed: {ex.Message}");
-            return false;
+            LogFailure(nameof(IsWindowPinned), ex);
+            return null;
         }
         finally
         {
