@@ -65,6 +65,17 @@ internal sealed class TrayApplication : Form
         _cleanupTimer.Tick += (_, _) => _manager.CleanupStaleEntries();
     }
 
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x00000080;  // WS_EX_TOOLWINDOW keeps the host out of Task View and Alt+Tab.
+            cp.ExStyle &= ~0x00040000; // WS_EX_APPWINDOW
+            return cp;
+        }
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
