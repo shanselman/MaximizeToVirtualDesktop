@@ -196,13 +196,18 @@ internal sealed class FullScreenManager
         timer.Tick += (_, _) =>
         {
             if (!IsMaximizePending(entry)) return;
-            if (_tickCount() > expires) { CancelMaximize(entry); return; }
             if (_operationInProgress) return;
             RunOperation(() =>
             {
-                var result = TryCompleteMaximize(entry, before, expires);
-                if (result != MaximizeResult.Retry || _tickCount() >= expires)
-                    CancelMaximize(entry);
+                var result = _tickCount() > expires
+                    ? MaximizeResult.Cancel
+                    : TryCompleteMaximize(entry, before, expires);
+                if (result == MaximizeResult.Retry && _tickCount() < expires) return;
+                CancelMaximize(entry);
+                // Focus changes and timer expiry need not produce another location event.
+                // Let the next lifecycle scan recheck placement without overriding another request.
+                if (result != MaximizeResult.Done && ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
+                    _pendingCleanup.TryAdd(entry.Hwnd, new CleanupRequest(entry, CleanupReason.ObservedRestore));
             });
         };
         timer.Start();
@@ -363,6 +368,8 @@ internal sealed class FullScreenManager
                 _pendingCleanup.Remove(entry.Hwnd);
                 return false;
             }
+            if (!NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint flags) || flags != 0)
+                return false;
         }
         return true;
     }
@@ -421,9 +428,10 @@ internal sealed class FullScreenManager
                 Trace.WriteLine("FullScreenManager: Desktop removed but placement restore failed.");
         }
         // Background cleanup must not move focus away from another desktop.
-        if (currentBefore == entry.TempDesktopId)
+        if (currentBefore == entry.TempDesktopId
+            && (request.Reason == CleanupReason.Restore || NativeMethods.IsForegroundRoot(entry.Hwnd)))
         {
-            NativeMethods.SetForegroundWindow(entry.Hwnd);
+            if (request.Reason == CleanupReason.Restore) NativeMethods.SetForegroundWindow(entry.Hwnd);
             if (_settings.ShowSwitchPopup)
                 NotificationOverlay.ShowNotification("← Restored", entry.ProcessName ?? "", entry.Hwnd);
         }

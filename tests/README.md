@@ -60,7 +60,7 @@ application version, repetitions, and observed result.
 | Drag/click continuously while a desktop is being created or removed | Mouse input never stalls (hook runs on its own thread) |
 | Move an already-maximized window with the hotkey | No extra maximize or forced 250 ms pause |
 | Move a normal window and immediately toggle again or select Restore All | The pending maximize cannot act on the restored window |
-| Switch focus or desktops, drag, hide, or minimize before the switch animation finishes | No late focus grab, forced maximize or overwritten user placement |
+| Switch focus or desktops, drag, hide, or minimize before the switch animation finishes | No late focus grab, forced maximize or overwritten user placement. A canceled maximize of a normal window cleans up after input and cloaking end, even without another move. |
 | Move several windows and use Restore All | Each available original desktop receives its own window. The recovery file retains only unresolved desktops |
 | Switch to another desktop and generate frequent popup events | Unrelated popups do not postpone detection of a closed tracked window |
 | Minimize; restore by title-bar drag | Minimized state or user's resulting rectangle is preserved |

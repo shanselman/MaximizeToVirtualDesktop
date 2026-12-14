@@ -347,6 +347,39 @@ foreach (var (scenario, interrupt) in new (string, Action<Fixture>)[]
         $"A delayed maximize cannot override {scenario}");
 }
 
+foreach (var (scenario, interrupt) in new (string, Action<Fixture>)[]
+{
+    ("focus loss", x => NativeMethods.Foreground = 2222),
+    ("switch away", x => x.Vds.Current = x.Other),
+    ("new bounds", x => x.Window.Placement.rcNormalPosition.Left++),
+    ("timer expiry", x => x.Now += 1001),
+})
+{
+    f = new Fixture(tracked: false);
+    f.Manager.MaximizeToDesktop(f.Hwnd);
+    interrupt(f);
+    var current = f.Vds.Current;
+    var bounds = f.Window.Placement.rcNormalPosition;
+    FormsTimer.Running.Single().Fire();
+    f.Now += 1001;
+    f.Manager.RetryPendingCleanup(f.Now);
+    Check(f.Tracker.Count == 0 && f.Window.Desktop == f.Original && f.Vds.RemoveCalls == 1,
+        $"Cancellation after {scenario} cleans up without another window event");
+    Check(NativeMethods.ForegroundWrites == 0 && NativeMethods.PlacementWrites == 0
+        && f.Window.Placement.rcNormalPosition == bounds && (current != f.Other || f.Vds.Current == current),
+        $"Cancellation after {scenario} respects new focus and placement");
+}
+
+f = new Fixture(tracked: false);
+f.Manager.MaximizeToDesktop(f.Hwnd);
+NativeMethods.Foreground = 2222;
+FormsTimer.Running.Single().Fire();
+f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Now += 1001;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 1 && !f.Manager.HasPendingCleanup && f.Vds.RemoveCalls == 0,
+    "A new maximize supersedes queued cancellation");
+
 foreach (var (condition, change) in new (string, Action<Fixture, bool>)[]
 {
     ("switch animation", (x, wait) => x.Window.Cloak = wait ? 2u : 0u),
@@ -388,6 +421,12 @@ for (int tick = 0; tick < 4; tick++)
 }
 Check(NativeMethods.ShowCalls == 0 && FormsTimer.Running.Count == 0 && f.Vds.DesktopReads == reads,
     "Persistent cloak expires after one second without querying the Shell");
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 0 && f.Manager.HasPendingCleanup, "Do not remove a desktop mid-animation");
+f.Window.Cloak = 0;
+f.Now += 1001;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 0, "Cleanup resumes after the animation without a location event");
 
 f = new Fixture(tracked: false);
 f.Vds.MoveSucceeds = false;
