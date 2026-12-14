@@ -226,6 +226,7 @@ Scenario((ui, manager, tracker) =>
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_SHOW, b.Hwnd);
     NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_HIDE, b.Hwnd);
+    Check(manager.PendingHiddenCleanup is null, "SHOW/HIDE cancels the old retry before posted work runs");
     ui.Drain();
     Timer.FireAll(); // Reconcile is blocked by the pressed mouse button.
     Check(manager.PendingHiddenCleanup is null, "SHOW/HIDE cancels the old retry even during input");

@@ -137,6 +137,15 @@ internal sealed class WindowMonitor : IDisposable
             || (entry != null && window != entry.Identity)
             || !NativeMethods.IsTopLevelWindow(hwnd)) return;
 
+        if (visibility && entry != null)
+        {
+            // These out-of-context events arrive on the installing UI thread.
+            // Invalidate before a nested Shell lookup resumes, not on the next post.
+            _hidden.Forget(window);
+            _manager.CancelHiddenCleanup(entry);
+            _nextLifecycleScan = 0;
+        }
+
         // A drag, or a maximize followed immediately by a restore, supersedes
         // the delayed ShowWindow even if the final normal bounds are unchanged.
         if (entry != null && _manager.IsMaximizePending(entry))
@@ -222,14 +231,6 @@ internal sealed class WindowMonitor : IDisposable
             _automatic.Forget(hwnd);
             if (e.Sample.Eligible && entry == null) _automatic.Seed(e.Sample);
 
-            // Cancel the old retry now. The separate tray cleanup timer can
-            // run before Reconcile, especially during a drag.
-            _hidden.Forget(e.Window);
-            if (entry != null && entry.Identity == e.Window && ReferenceEquals(entry, e.Entry))
-            {
-                _manager.CancelHiddenCleanup(entry);
-                _nextLifecycleScan = 0;
-            }
             return;
         }
 

@@ -88,6 +88,7 @@ Check(f.Tracker.Count == 1 && f.Vds.RemoveCalls == 1, "A newly hidden window wai
 f = new Fixture();
 f.Vds.RemoveSucceeds = false;
 f.Manager.Toggle(f.Hwnd);
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
 f.Vds.RemoveSucceeds = true; f.Now += 1001;
 f.Manager.CleanupStaleEntries();
 Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2 && NativeMethods.PlacementWrites == 1,
@@ -214,6 +215,13 @@ f.Vds.DuringLookup = null;
 f.Now += 1000;
 f.Manager.RetryPendingCleanup(f.Now);
 Check(f.Vds.RemoveCalls == 1 && f.Tracker.Count == 0, "A deferred deletion can resume on a later scan");
+
+f = new Fixture();
+f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+f.Vds.DuringRemove = () => f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Tracker.Count == 0 && NativeMethods.PlacementWrites == 0,
+    "A maximize during removal is not overwritten by the completed automatic restore");
 
 f = new Fixture();
 NativeMethods.Foreground = 2000;
