@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using MaximizeToVirtualDesktop.Interop;
 
 namespace MaximizeToVirtualDesktop;
@@ -117,7 +118,7 @@ internal sealed class FullScreenManager : IDisposable
         }
         try
         {
-            var name = GetProcessName(request.ProcessId);
+            var name = GetWindowLabel(hwnd);
             if (name != null) _vds.SetDesktopName(temp, $"[MVD] {name}");
             var entry = new TrackingEntry(hwnd, request.OriginalDesktopId, id.Value,
                 request.ProcessId, name, request.Placement);
@@ -292,27 +293,48 @@ internal sealed class FullScreenManager : IDisposable
         foreach (var pending in _tracker.PendingCleanup()) TryCleanup(pending);
     });
 
-    private static string? GetProcessName(int pid)
+    /// <summary>
+    /// Label for a window: its own caption, else its process name.
+    /// Process.MainWindowTitle enumerated every top-level window and took a full process
+    /// snapshot on each call, and it named the process's main window rather than the one
+    /// being moved. InternalGetWindowText reads the stored caption directly and never sends
+    /// WM_GETTEXT, so a hung application cannot block the UI thread here.
+    /// </summary>
+    private static string? GetWindowLabel(IntPtr hwnd)
     {
         try
         {
-            using var process = Process.GetProcessById(pid);
-            return !string.IsNullOrWhiteSpace(process.MainWindowTitle)
-                ? process.MainWindowTitle : process.ProcessName;
+            var buffer = new StringBuilder(256);
+            int length = InternalGetWindowText(hwnd, buffer, buffer.Capacity);
+            if (length > 0)
+            {
+                var title = buffer.ToString(0, Math.Min(length, buffer.Length)).Trim();
+                if (title.Length > 0) return title;
+            }
+
+            NativeMethods.GetWindowThreadProcessId(hwnd, out int processId);
+            using var process = Process.GetProcessById(processId);
+            return process.ProcessName;
         }
-        catch { return null; }
+        catch
+        {
+            return null; // Non-critical: the label is cosmetic.
+        }
     }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int InternalGetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
 
     public void PinToggle(IntPtr hwnd) => Run(() =>
     {
-        if (NativeMethods.GetWindowThreadProcessId(hwnd, out int pid) == 0) return;
+        if (!NativeMethods.IsWindow(hwnd)) return;
         var message = _vds.IsWindowPinned(hwnd) switch
         {
             true => _vds.UnpinWindow(hwnd) ? "📌 Unpinned" : "⚠ Unpin Failed",
             false => _vds.PinWindow(hwnd) ? "📌 Pinned to All Desktops" : "⚠ Pin Failed",
             null => "⚠ Pin status unavailable"
         };
-        NotificationOverlay.ShowNotification(message, GetProcessName(pid) ?? "", hwnd);
+        NotificationOverlay.ShowNotification(message, GetWindowLabel(hwnd) ?? "", hwnd);
     });
 
     public void Dispose()
