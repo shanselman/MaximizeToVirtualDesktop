@@ -73,8 +73,10 @@ namespace MaximizeToVirtualDesktop
             return true;
         }
         public bool? LastSwitchAnimated { get; private set; }
+        public int SwitchCalls;
         public bool SwitchToDesktop(IVirtualDesktop desktop, bool animate)
         {
+            SwitchCalls++;
             LastSwitchAnimated = animate;
             if (!SwitchSucceeds) return false;
             Current = ((FakeDesktop)desktop).Id;
@@ -83,16 +85,22 @@ namespace MaximizeToVirtualDesktop
         }
         public bool RemoveDesktop(IVirtualDesktop desktop)
             => RemoveDesktop(((FakeDesktop)desktop).Id, Current, out _);
-        public bool RemoveDesktop(Guid id, Guid preferred, out Guid? currentBefore, Func<bool>? canRemove = null)
+        public bool RemoveDesktop(Guid id, Guid preferred, out Guid? currentBefore, Func<bool>? canRemove = null,
+            Func<IVirtualDesktop, bool>? switchBack = null)
         {
             currentBefore = Current;
             DuringLookup?.Invoke();
+            var fallback = DesktopCleanupPolicy.SelectFallback(Desktops.ToArray(), id, preferred, Current);
+            if (switchBack != null && currentBefore == id && fallback != null)
+            {
+                if (Current != id || (canRemove != null && !canRemove())
+                    || !switchBack(new FakeDesktop(fallback.Value))) return false;
+            }
             if (canRemove != null && !canRemove()) return false;
             RemoveCalls++;
             DuringRemove?.Invoke();
             if (!RemoveSucceeds) return false;
             if (!Desktops.Contains(id)) return true;
-            var fallback = DesktopCleanupPolicy.SelectFallback(Desktops.ToArray(), id, preferred, Current);
             if (fallback == null) return false;
             Desktops.Remove(id);
             if (Current == id) Current = fallback.Value;
@@ -103,6 +111,14 @@ namespace MaximizeToVirtualDesktop
         public bool? WindowPinned = false;
         public bool AppPinned;
         public int PinWrites;
+        public int PinReconnects;
+        public bool? PinAfterReconnect;
+        public bool ReconnectPinService()
+        {
+            PinReconnects++;
+            WindowPinned = PinAfterReconnect;
+            return WindowPinned.HasValue;
+        }
         public bool? IsWindowPinned(IntPtr hwnd, bool includeApp = false)
             => includeApp && AppPinned ? true : WindowPinned;
         public bool PinWindow(IntPtr hwnd) { PinWrites++; WindowPinned = true; return true; }
@@ -154,8 +170,6 @@ namespace MaximizeToVirtualDesktop.Interop
             => window.IsValid && ReadWindowIdentity(window.Hwnd) == window;
         public static bool IsMoveSizeActive(WindowIdentity window)
             => Windows.TryGetValue(window.Hwnd, out var w) && w.Moving;
-        public static bool IsMoveSizeActiveOnThread(uint threadId)
-            => Windows.Values.Any(w => w.ThreadId == threadId && w.Moving);
         public static short GetAsyncKeyState(int key) => MouseDown ? unchecked((short)0x8000) : (short)0;
         public static IntPtr GetForegroundWindow() => Foreground != 0 ? Foreground : Windows.Keys.FirstOrDefault();
         public static bool IsForegroundRoot(IntPtr hwnd) => GetForegroundWindow() == hwnd;

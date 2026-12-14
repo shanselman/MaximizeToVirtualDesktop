@@ -4,7 +4,7 @@ These executable test projects target .NET 10 and add no NuGet dependencies.
 They link production source into small test programs with platform fakes.
 Run them with `dotnet run`, not `dotnet test`.
 
-The managed tests do not exercise Windows Shell integration. Use the manual
+The native checks exercise hidden Windows handles, not desktop switching. Use the manual
 checklist below to verify those behaviors on the target Windows build.
 
 ## Build and run
@@ -16,7 +16,7 @@ On Windows with the .NET 10 SDK, from the repository root:
 ```
 
 The script builds the application and manual probe, then runs all three
-managed suites. It writes a transcript to a unique file in the user's temp
+managed suites and the native checks. It writes a transcript to a unique file in the user's temp
 directory. It does not launch MVD/the probe, manipulate virtual desktops,
 or restart Explorer.
 
@@ -26,6 +26,7 @@ Individual suites can also be run from the repository root:
 dotnet run --project tests/MaximizeToVirtualDesktop.PolicyTests -c Release
 dotnet run --project tests/MaximizeToVirtualDesktop.CleanupTests -c Release
 dotnet run --project tests/MaximizeToVirtualDesktop.AdmissionTests -c Release
+dotnet run --project tests/MaximizeToVirtualDesktop.NativeTests -c Release
 ```
 
 | Suite | Scope | Not covered |
@@ -33,6 +34,7 @@ dotnet run --project tests/MaximizeToVirtualDesktop.AdmissionTests -c Release
 | PolicyTests | Native maximize intent, wrapping timestamps, hidden-window debounce, fallback policy | Win32/COM |
 | CleanupTests | Production manager and tracker, delayed maximize, cancellation, retries, reentrancy and batched persistence | Real Shell deletion, migration, timers, file I/O and COM references |
 | AdmissionTests | Production monitor and admission policy, fake event bursts, queued clicks and lifecycle deadlines | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
+| NativeTests | Real owned popup and child HWNDs, idle hidden cmd console when the host exposes one | Foreground input, Shell COM, actual clicks |
 
 A fake with a `cloaked` flag does not prove that the real DWM adapter works.
 Likewise, fake Shell migration is a model to review, not evidence of actual
@@ -47,6 +49,7 @@ application version, repetitions, and observed result.
 | Scenario | Expected outcome to verify |
 |---|---|
 | Native Shift+maximize in inverted mode, then release Shift | No extra virtual desktop |
+| Click maximize on an owned popup and toggle a classic Command Prompt | The popup, not its owner, is targeted. An idle console does not block the toggle or cleanup |
 | Maximize, drag-to-restore, drag, maximize again repeatedly | Input remains responsive; no deletion during move/size |
 | Actual window destruction | Only the tracked temporary desktop is cleaned up |
 | Close to tray, reopen same HWND | Hidden state preserved; reopening is on a valid fallback desktop |
@@ -83,11 +86,12 @@ really quit, hide for 200 ms/3 seconds, or minimize. It logs its own HWND,
 PID/TID, visible/iconic/cloak state to a temp file. It never creates or deletes
 desktops itself. The three-second hide may intentionally exercise cleanup.
 
-With Windows animations enabled, confirm the desktop slides by default. Uncheck
-**Settings → Behavior → Animate desktop switches**, click OK and verify the next
-switch is instant. Restart to check persistence. Reset Defaults should restore
-the slide. A UI timer defers the maximize
-only for windows that still need it.
+With Windows animations enabled, confirm the desktop slides on maximize and
+restore by default. Uncheck **Settings → Behavior → Animate desktop switches**,
+click OK and verify both directions are instant. Restart to check persistence.
+Reset Defaults should restore the slide. A UI timer defers the maximize only
+for windows that still need it. A slow slide gets up to one extra second for
+the window to become visible and active.
 Shell calls remain synchronous, and a trigger click can still wait on a
 cross-process hit test. Compare input responsiveness on the same machine and
 Windows build, including a slow or unresponsive target application. Keep the

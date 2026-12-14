@@ -23,7 +23,7 @@ The app runs in the system tray. Right-click the tray icon for options:
 ## How It Works
 
 1. **Maximize** — moves the selected window to its own `[MVD]` desktop, switches with the Windows slide animation by default, then maximizes it if needed. Windows and apps pinned to all desktops stay put. Unpin them in Task View first.
-2. **Auto-restore on un-maximize** — if you restore/un-maximize a tracked window, it's automatically sent back to its original desktop and the temp desktop is cleaned up.
+2. **Auto-restore on un-maximize** — if you restore/un-maximize a tracked window, it's automatically sent back to its original desktop and the temp desktop is cleaned up. Returning from the active temporary desktop respects the same animation preference. Background cleanup doesn't switch desktops.
 3. **Auto-restore on close** — closing a tracked window triggers the same cleanup.
 4. **Toggle** — pressing the hotkey on an already-tracked window restores it.
 5. **Crash recovery** — if the app is killed or crashes, orphaned desktops are automatically cleaned up on next launch.

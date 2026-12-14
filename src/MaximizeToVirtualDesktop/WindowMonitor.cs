@@ -290,7 +290,7 @@ internal sealed class WindowMonitor : IDisposable
 
             if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return;
             var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
-            if (foreground.IsValid && NativeMethods.IsMoveSizeActiveOnThread(foreground.ThreadId)) return;
+            if (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground)) return;
 
             foreach (var pair in _destroyed.ToArray())
             {

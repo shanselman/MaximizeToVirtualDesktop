@@ -12,7 +12,7 @@ function Invoke-DotNet {
 }
 $app = Join-Path $repo 'src\MaximizeToVirtualDesktop\MaximizeToVirtualDesktop.csproj'
 $probe = Join-Path $repo 'tools\WindowLifecycleProbe\WindowLifecycleProbe.csproj'
-$tests = @('PolicyTests', 'CleanupTests', 'AdmissionTests') | ForEach-Object {
+$tests = @('PolicyTests', 'CleanupTests', 'AdmissionTests', 'NativeTests') | ForEach-Object {
     Join-Path $repo "tests\MaximizeToVirtualDesktop.$_\MaximizeToVirtualDesktop.$_.csproj"
 }
 foreach ($project in (@($app, $probe) + $tests)) {
