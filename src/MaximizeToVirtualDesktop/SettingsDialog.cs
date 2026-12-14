@@ -18,6 +18,7 @@ internal sealed class SettingsDialog : Form
 
     private readonly CheckBox _chkInvertShiftClick;
     private readonly CheckBox _chkShowSwitchPopup;
+    private readonly CheckBox _chkAnimateDesktopSwitches;
     private Button _btnStartup = null!;
 
     // (display name, VK code) pairs for the key combo boxes
@@ -83,6 +84,14 @@ internal sealed class SettingsDialog : Form
             Location = new Point(10, 54),
         };
         grpBehavior.Controls.Add(_chkInvertShiftClick);
+        _chkAnimateDesktopSwitches = new CheckBox
+        {
+            Text = "Animate desktop switches",
+            AutoSize = true,
+            Checked = settings.AnimateDesktopSwitches,
+            Location = new Point(10, 84),
+        };
+        grpBehavior.Controls.Add(_chkAnimateDesktopSwitches);
         y += grpBehavior.Height + 12;
 
         // Manage Startup group
@@ -198,6 +207,7 @@ internal sealed class SettingsDialog : Form
         _cmbPinKey.SelectedIndex = Array.FindIndex(SupportedKeys, k => k.Vk == NativeMethods.VK_P);
 
         _chkShowSwitchPopup.Checked = true;
+        _chkAnimateDesktopSwitches.Checked = true;
         _chkInvertShiftClick.Checked = false;
     }
 
@@ -261,6 +271,7 @@ internal sealed class SettingsDialog : Form
         _settings.PinHotkeyModifiers = BuildModifiers(_chkPinCtrl, _chkPinAlt, _chkPinShift, _chkPinWin);
         _settings.PinHotkeyKey       = _cmbPinKey.SelectedIndex >= 0 ? SupportedKeys[_cmbPinKey.SelectedIndex].Vk : NativeMethods.VK_P;
         _settings.ShowSwitchPopup    = _chkShowSwitchPopup.Checked;
+        _settings.AnimateDesktopSwitches = _chkAnimateDesktopSwitches.Checked;
         _settings.InvertShiftClick   = _chkInvertShiftClick.Checked;
     }
 

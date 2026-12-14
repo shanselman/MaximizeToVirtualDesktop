@@ -10,10 +10,12 @@ namespace MaximizeToVirtualDesktop.Interop;
 internal abstract class DesktopManagerAdapter : IDisposable
 {
     public abstract int GetCount();
+    public abstract void GetDesktops(out IObjectArray desktops);
     public abstract IVirtualDesktop GetCurrentDesktop();
     public abstract IVirtualDesktop CreateDesktop();
     public abstract void MoveViewToDesktop(IApplicationView view, IVirtualDesktop desktop);
     public abstract int GetAdjacentDesktop(IVirtualDesktop from, int direction, out IVirtualDesktop desktop);
+    public abstract void SwitchDesktop(IVirtualDesktop desktop);
     public abstract void SwitchDesktopWithAnimation(IVirtualDesktop desktop);
     public abstract void RemoveDesktop(IVirtualDesktop desktop, IVirtualDesktop fallback);
     public abstract IVirtualDesktop FindDesktop(ref Guid desktopId);
@@ -103,12 +105,15 @@ internal abstract class DesktopManagerAdapter : IDisposable
         public Adapter24H2(IVirtualDesktopManagerInternal24H2 com) => _com = com;
 
         public override int GetCount() => _com!.GetCount();
+        public override void GetDesktops(out IObjectArray desktops) => _com!.GetDesktops(out desktops);
         public override IVirtualDesktop GetCurrentDesktop() => _com!.GetCurrentDesktop();
         public override IVirtualDesktop CreateDesktop() => _com!.CreateDesktop();
         public override void MoveViewToDesktop(IApplicationView view, IVirtualDesktop desktop)
             => _com!.MoveViewToDesktop(view, desktop);
         public override int GetAdjacentDesktop(IVirtualDesktop from, int direction, out IVirtualDesktop desktop)
             => _com!.GetAdjacentDesktop(from, direction, out desktop);
+        public override void SwitchDesktop(IVirtualDesktop desktop)
+            => _com!.SwitchDesktop(desktop);
         public override void SwitchDesktopWithAnimation(IVirtualDesktop desktop)
             => _com!.SwitchDesktopWithAnimation(desktop);
         public override void RemoveDesktop(IVirtualDesktop desktop, IVirtualDesktop fallback)
@@ -132,12 +137,15 @@ internal abstract class DesktopManagerAdapter : IDisposable
         public AdapterPre24H2(IVirtualDesktopManagerInternalPre24H2 com) => _com = com;
 
         public override int GetCount() => _com!.GetCount();
+        public override void GetDesktops(out IObjectArray desktops) => _com!.GetDesktops(out desktops);
         public override IVirtualDesktop GetCurrentDesktop() => _com!.GetCurrentDesktop();
         public override IVirtualDesktop CreateDesktop() => _com!.CreateDesktop();
         public override void MoveViewToDesktop(IApplicationView view, IVirtualDesktop desktop)
             => _com!.MoveViewToDesktop(view, desktop);
         public override int GetAdjacentDesktop(IVirtualDesktop from, int direction, out IVirtualDesktop desktop)
             => _com!.GetAdjacentDesktop(from, direction, out desktop);
+        public override void SwitchDesktop(IVirtualDesktop desktop)
+            => _com!.SwitchDesktop(desktop);
         public override void SwitchDesktopWithAnimation(IVirtualDesktop desktop)
             => _com!.SwitchDesktopWithAnimation(desktop);
         public override void RemoveDesktop(IVirtualDesktop desktop, IVirtualDesktop fallback)

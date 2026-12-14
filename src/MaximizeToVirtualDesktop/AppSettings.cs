@@ -39,6 +39,8 @@ internal sealed class AppSettings
     /// </summary>
     public bool ShowSwitchPopup { get; set; } = true;
 
+    public bool AnimateDesktopSwitches { get; set; } = true;
+
     public static AppSettings Load()
     {
         try
