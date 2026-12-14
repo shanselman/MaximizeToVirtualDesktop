@@ -18,10 +18,11 @@ internal sealed class FullScreenManager
     private bool _operationInProgress;
     internal bool IsBusy => _operationInProgress;
     internal NormalMaximizeIntent NormalClicks { get; } = new();
-    private enum CleanupReason { Restore, ObservedRestore, Hidden, Destroyed }
+    private enum CleanupReason { Restore, ObservedRestore, Hidden, Destroyed, Rollback }
     private sealed record CleanupRequest(TrackingEntry Entry, CleanupReason Reason)
     {
         public long RetryAt { get; set; }
+        public bool SwitchedBack { get; set; }
     }
     private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
     internal bool HasPendingCleanup => _pendingCleanup.Count != 0;
@@ -87,7 +88,7 @@ internal sealed class FullScreenManager
             return;
         }
 
-        var pinned = _vds.IsWindowPinned(hwnd, includeApp: true);
+        var pinned = ReadPinState(hwnd, includeApp: true);
         if (pinned != false)
         {
             NotificationOverlay.ShowNotification("Cannot move window", pinned == true
@@ -131,12 +132,14 @@ internal sealed class FullScreenManager
             // Non-critical, continue
         }
 
+        var entry = new TrackingEntry(identity, originalDesktopId.Value, tempDesktopId.Value,
+            tempDesktop, processName, originalPlacement);
+
         // 5. Move only the requested window.
         if (!NativeMethods.MatchesWindow(identity) || !_vds.MoveWindowToDesktop(hwnd, tempDesktop))
         {
             Trace.WriteLine($"FullScreenManager: Failed to move window {hwnd}, rolling back.");
-            _vds.RemoveDesktop(tempDesktop);
-            Marshal.ReleaseComObject(tempDesktop);
+            RollBackDesktop(entry);
             return;
         }
 
@@ -154,15 +157,12 @@ internal sealed class FullScreenManager
             {
                 if (origDesktop != null) Marshal.ReleaseComObject(origDesktop);
             }
-            _vds.RemoveDesktop(tempDesktop);
-            Marshal.ReleaseComObject(tempDesktop);
+            RollBackDesktop(entry);
             return;
         }
 
         // 7. Save ownership before yielding to the UI loop, even if the window
         // disappeared during the switch. Cleanup still owns the new desktop.
-        var entry = new TrackingEntry(identity, originalDesktopId.Value, tempDesktopId.Value,
-            tempDesktop, processName, originalPlacement);
         _tracker.Track(entry);
         if (!NativeMethods.MatchesWindow(identity)) return;
 
@@ -188,6 +188,14 @@ internal sealed class FullScreenManager
         Trace.WriteLine($"FullScreenManager: Successfully moved window to desktop {tempDesktopId}");
     }
 
+    private void RollBackDesktop(TrackingEntry entry)
+    {
+        // Even a failed move can leave a desktop behind. Keep ownership until
+        // removal succeeds, but never apply placement to a window we didn't move.
+        _tracker.Track(entry);
+        RequestCleanup(entry.Hwnd, CleanupReason.Rollback);
+    }
+
     internal bool IsMaximizePending(TrackingEntry entry)
         => _pendingMaximizes.TryGetValue(entry.Hwnd, out var pending)
             && ReferenceEquals(pending.Entry, entry);
@@ -198,6 +206,8 @@ internal sealed class FullScreenManager
         // This also works if installing the WinEvent monitor failed.
         var timer = new System.Windows.Forms.Timer { Interval = 250 };
         long expires = _tickCount() + 1000;
+        bool waitingForActivation = !NativeMethods.IsForegroundRoot(entry.Hwnd);
+        bool slideExtended = false;
         _pendingMaximizes.Add(entry.Hwnd, (entry, timer));
         timer.Tick += (_, _) =>
         {
@@ -205,9 +215,16 @@ internal sealed class FullScreenManager
             if (_operationInProgress) return;
             RunOperation(() =>
             {
-                var result = _tickCount() > expires
-                    ? MaximizeResult.Cancel
-                    : TryCompleteMaximize(entry, before, expires);
+                var result = _tickCount() > expires ? MaximizeResult.Cancel
+                    : TryCompleteMaximize(entry, before, expires, waitingForActivation);
+                if (result == MaximizeResult.Sliding)
+                {
+                    // Grant one bounded extension, not a fresh deadline on every tick.
+                    if (!slideExtended) expires += 1000;
+                    slideExtended = true;
+                    waitingForActivation = true;
+                    result = MaximizeResult.Retry;
+                }
                 if (result == MaximizeResult.Retry && _tickCount() < expires) return;
                 CancelMaximize(entry);
                 // Focus changes and timer expiry need not produce another location event.
@@ -219,24 +236,27 @@ internal sealed class FullScreenManager
         timer.Start();
     }
 
-    private enum MaximizeResult { Done, Cancel, Retry }
+    private enum MaximizeResult { Done, Cancel, Retry, Sliding }
 
-    private MaximizeResult TryCompleteMaximize(TrackingEntry entry, NativeMethods.RECT before, long expires)
+    private MaximizeResult TryCompleteMaximize(TrackingEntry entry, NativeMethods.RECT before, long expires,
+        bool waitingForActivation)
     {
         var hwnd = entry.Hwnd;
         if (!ReferenceEquals(_tracker.Get(hwnd), entry)
             || !NativeMethods.MatchesWindow(entry.Identity)
-            || !NativeMethods.IsForegroundRoot(hwnd)
             || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
             return MaximizeResult.Cancel;
         // DWM may still be animating the switch. Avoid calling the Shell while
         // the window is cloaked, or while the initiating click is still held.
-        if (!NativeMethods.TryGetCloakFlags(hwnd, out var cloak) || cloak != 0
-            || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0)
+        if (!NativeMethods.TryGetCloakFlags(hwnd, out var cloak)) return MaximizeResult.Retry;
+        if (cloak != 0) return MaximizeResult.Sliding;
+        if (!NativeMethods.IsForegroundRoot(hwnd))
+            return waitingForActivation ? MaximizeResult.Retry : MaximizeResult.Cancel;
+        if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0)
             return MaximizeResult.Retry;
         if (_vds.GetCurrentDesktopId() is not { } active) return MaximizeResult.Retry;
         if (active != entry.TempDesktopId) return MaximizeResult.Cancel;
-        if (_vds.IsWindowPinned(hwnd, includeApp: true) != false) return MaximizeResult.Cancel;
+        if (ReadPinState(hwnd, includeApp: true) != false) return MaximizeResult.Cancel;
         if (_vds.GetDesktopIdForWindow(hwnd) is not { } desktop) return MaximizeResult.Retry;
         if (desktop != entry.TempDesktopId) return MaximizeResult.Cancel;
 
@@ -248,7 +268,7 @@ internal sealed class FullScreenManager
             || !NativeMethods.IsForegroundRoot(hwnd) || !NativeMethods.IsWindowVisible(hwnd)
             || NativeMethods.IsIconic(hwnd)
             || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
-            || NativeMethods.IsMoveSizeActiveOnThread(entry.Identity.ThreadId) || _tickCount() > expires)
+            || NativeMethods.IsMoveSizeActive(entry.Identity) || _tickCount() > expires)
             return MaximizeResult.Cancel;
         if (!NativeMethods.TryGetCloakFlags(hwnd, out cloak) || cloak != 0
             || !NativeMethods.GetWindowPlacement(hwnd, ref current)) return MaximizeResult.Retry;
@@ -332,8 +352,11 @@ internal sealed class FullScreenManager
         if (entry == null) return;
         if (reason == CleanupReason.Restore) CancelMaximize(entry);
         var request = _pendingCleanup.GetValueOrDefault(hwnd);
+        // Visibility observations must not replace a durable user or rollback request.
         if (request != null && ReferenceEquals(request.Entry, entry)
-            && request.Reason == CleanupReason.Restore && reason == CleanupReason.ObservedRestore) return;
+            && (request.Reason == CleanupReason.Rollback ||
+                (request.Reason == CleanupReason.Restore && reason is CleanupReason.ObservedRestore or CleanupReason.Hidden)))
+            return;
         if (request == null || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
         {
             request = new CleanupRequest(entry, reason);
@@ -346,9 +369,8 @@ internal sealed class FullScreenManager
     {
         if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return true;
         var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
-        return (foreground.IsValid && NativeMethods.IsMoveSizeActiveOnThread(foreground.ThreadId))
-            || (alive && foreground.ThreadId != entry.Identity.ThreadId
-                && NativeMethods.IsMoveSizeActiveOnThread(entry.Identity.ThreadId));
+        return (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground))
+            || (alive && foreground != entry.Identity && NativeMethods.IsMoveSizeActive(entry.Identity));
     }
 
     private bool CanRemove(CleanupRequest request, bool afterLookup)
@@ -375,7 +397,8 @@ internal sealed class FullScreenManager
                 _pendingCleanup.Remove(entry.Hwnd);
                 return false;
             }
-            if (!NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint flags) || flags != 0)
+            if (!NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint flags)
+                || (flags != 0 && !(request.SwitchedBack && flags == 2))) // DWM_CLOAKED_SHELL after our own switch
                 return false;
         }
         return true;
@@ -403,8 +426,15 @@ internal sealed class FullScreenManager
 
         // A posted cancellation can run while the Shell resolves either desktop.
         if (!CanRemove(request, afterLookup: false)) return;
+        bool SwitchBack(IVirtualDesktop fallback)
+        {
+            if (!_vds.SwitchToDesktop(fallback, _settings.AnimateDesktopSwitches)) return false;
+            request.SwitchedBack = true;
+            return true;
+        }
+        bool restore = request.Reason is CleanupReason.Restore or CleanupReason.ObservedRestore;
         if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId, out var currentBefore,
-                () => CanRemove(request, afterLookup: true)))
+                () => CanRemove(request, afterLookup: true), restore ? SwitchBack : null))
         {
             // Count backoff from the end of a slow Shell failure.
             request.RetryAt = _tickCount() + 1000;
@@ -504,6 +534,14 @@ internal sealed class FullScreenManager
     /// </summary>
     public void PinToggle(IntPtr hwnd) => RunOperation(() => PinToggleCore(hwnd));
 
+    private bool? ReadPinState(IntPtr hwnd, bool includeApp = false)
+    {
+        var pinned = _vds.IsWindowPinned(hwnd, includeApp);
+        if (pinned == null && _vds.ReconnectPinService())
+            return _vds.IsWindowPinned(hwnd, includeApp);
+        return pinned;
+    }
+
     private void PinToggleCore(IntPtr hwnd)
     {
         if (!NativeMethods.IsWindow(hwnd))
@@ -514,7 +552,7 @@ internal sealed class FullScreenManager
 
         string? processName = GetWindowLabel(hwnd);
 
-        var message = _vds.IsWindowPinned(hwnd) switch
+        var message = ReadPinState(hwnd) switch
         {
             true => _vds.UnpinWindow(hwnd) ? "📌 Unpinned" : "⚠ Unpin Failed",
             false => _vds.PinWindow(hwnd) ? "📌 Pinned to All Desktops" : "⚠ Pin Failed",

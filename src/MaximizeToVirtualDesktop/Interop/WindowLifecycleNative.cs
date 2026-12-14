@@ -12,7 +12,7 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
 
@@ -33,26 +33,39 @@ internal static partial class NativeMethods
     internal static bool MatchesWindow(WindowIdentity window)
         => window.IsValid && IsWindow(window.Hwnd) && ReadWindowIdentity(window.Hwnd) == window;
 
+    internal static IntPtr RootWindow(IntPtr hwnd) => GetAncestor(hwnd, GA_ROOT);
+
     internal static bool IsTopLevelWindow(IntPtr hwnd)
-        => hwnd != IntPtr.Zero && GetAncestor(hwnd, GA_ROOT) == hwnd;
+        => hwnd != IntPtr.Zero && RootWindow(hwnd) == hwnd;
 
     /// <summary>Same foreground test automatic admission uses, without the rest of the snapshot.</summary>
     internal static bool IsForegroundRoot(IntPtr hwnd)
     {
         IntPtr foreground = GetForegroundWindow();
-        return foreground != IntPtr.Zero && GetAncestor(foreground, GA_ROOT) == hwnd;
+        return foreground != IntPtr.Zero && RootWindow(foreground) == hwnd;
+    }
+
+    internal static unsafe bool IsClassicConsole(IntPtr hwnd)
+    {
+        char* name = stackalloc char[32];
+        int length = GetClassName(hwnd, name, 32);
+        return new ReadOnlySpan<char>(name, length) is "ConsoleWindowClass";
     }
 
     internal static bool IsMoveSizeActive(WindowIdentity window)
-        => MatchesWindow(window) && IsMoveSizeActiveOnThread(window.ThreadId);
-
-    // Callers with a freshly read identity can query the input thread directly.
-    internal static bool IsMoveSizeActiveOnThread(uint threadId)
     {
+        if (!MatchesWindow(window)) return false;
         var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
-        // Unknown input-loop state is not permission to switch/remove a desktop.
-        return !GetGUIThreadInfo(threadId, ref info)
-            || (info.flags & GUI_INMOVESIZE) != 0 || info.hwndMoveSize != IntPtr.Zero;
+        if (!GetGUIThreadInfo(window.ThreadId, ref info))
+        {
+            // Classic consoles can report the non-GUI client thread instead of conhost.
+            // Only for that case, query the real foreground input queue if active.
+            const int ErrorInvalidParameter = 87;
+            if (Marshal.GetLastPInvokeError() != ErrorInvalidParameter || !IsClassicConsole(window.Hwnd)) return true;
+            if (!IsForegroundRoot(window.Hwnd)) return false;
+            if (!GetGUIThreadInfo(0, ref info)) return true;
+        }
+        return (info.flags & GUI_INMOVESIZE) != 0 || info.hwndMoveSize != IntPtr.Zero;
     }
 
     internal const uint EVENT_OBJECT_SHOW = 0x8002;

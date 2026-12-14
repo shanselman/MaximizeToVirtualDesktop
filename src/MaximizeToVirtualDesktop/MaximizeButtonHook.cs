@@ -126,7 +126,7 @@ internal sealed class MaximizeButtonHook : IDisposable
     // The native click always passes through, even when the UI post succeeds.
     private bool PostMaximizeClick(IntPtr hitWindow, uint time, bool native)
     {
-        var hwnd = GetTopLevelWindow(hitWindow);
+        var hwnd = NativeMethods.RootWindow(hitWindow);
         var identity = NativeMethods.ReadWindowIdentity(hwnd);
         if (!identity.IsValid) return false;
 
@@ -180,21 +180,6 @@ internal sealed class MaximizeButtonHook : IDisposable
             return false;
         }
     }
-
-    private static IntPtr GetTopLevelWindow(IntPtr hwnd)
-    {
-        // Walk up the parent chain to find the top-level window
-        IntPtr current = hwnd;
-        IntPtr parent;
-        while ((parent = GetParent(current)) != IntPtr.Zero)
-        {
-            current = parent;
-        }
-        return current;
-    }
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetParent(IntPtr hWnd);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MSG

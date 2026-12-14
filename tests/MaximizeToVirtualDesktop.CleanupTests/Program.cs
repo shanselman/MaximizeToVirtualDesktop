@@ -95,9 +95,54 @@ Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2 && NativeMethods.PlacementW
     "An explicit toggle still retries while the tracked window is maximized");
 
 f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Manager.Restore(f.Hwnd);
+f.Window.Visible = false;
+f.Manager.HandleWindowHidden(f.Hwnd);
+f.Window.Visible = true;
+f.Manager.CancelHiddenCleanup(f.Tracker.Get(f.Hwnd)!);
+f.Vds.RemoveSucceeds = true;
+f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 0 && NativeMethods.PlacementWrites == 1 && f.Vds.SwitchCalls == 1,
+    "Hide/show cannot drop an explicit restore or replay the return slide");
+
+foreach (bool animate in new[] { true, false })
+{
+    f = new Fixture();
+    f.Settings.AnimateDesktopSwitches = animate;
+    f.Manager.Restore(f.Hwnd);
+    Check(f.Vds.LastSwitchAnimated == animate && f.Vds.Current == f.Original && f.Tracker.Count == 0,
+        $"An active restore respects AnimateDesktopSwitches={animate}");
+}
+
+f = new Fixture();
+f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+f.Vds.DuringSwitch = () => f.Window.Cloak = 2;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Vds.LastSwitchAnimated == true && f.Tracker.Count == 0,
+    "The return slide itself can cloak the restored window");
+
+f = new Fixture();
+f.Vds.DuringLookup = () => f.Vds.Current = f.Other;
+f.Manager.Restore(f.Hwnd);
+Check(f.Vds.SwitchCalls == 0 && f.Vds.Current == f.Other && NativeMethods.ForegroundWrites == 0,
+    "A user desktop switch during lookup wins over the return animation");
+
+f = new Fixture();
+f.Vds.SwitchSucceeds = false;
+f.Manager.Restore(f.Hwnd);
+Check(f.Vds.RemoveCalls == 0 && f.Manager.HasPendingCleanup, "Failed return switch retains ownership");
+f.Vds.SwitchSucceeds = true;
+f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(f.Vds.Current == f.Original && f.Tracker.Count == 0, "A failed return switch retries");
+
+f = new Fixture();
 f.Vds.Current = f.Other;
 f.Manager.Restore(f.Hwnd);
-Check(f.Vds.Current == f.Other && NativeMethods.ForegroundWrites == 0, "Background cleanup does not steal focus");
+Check(f.Vds.Current == f.Other && NativeMethods.ForegroundWrites == 0 && f.Vds.SwitchCalls == 0,
+    "Background cleanup does not steal focus");
 
 f = new Fixture();
 f.Manager.HandleWindowDestroyed(f.Hwnd);
@@ -322,6 +367,16 @@ Check(f.Vds.WindowPinned == true, "Explicit pin still works");
 f.Manager.PinToggle(f.Hwnd);
 Check(f.Vds.WindowPinned == false, "Explicit unpin still works");
 
+foreach (bool? recoveredPin in new bool?[] { false, true, null })
+{
+    f = new Fixture(tracked: false);
+    f.Vds.WindowPinned = null;
+    f.Vds.PinAfterReconnect = recoveredPin;
+    f.Manager.Toggle(f.Hwnd);
+    Check(f.Vds.PinReconnects == 1 && f.Vds.PinWrites == 0 && f.Vds.MoveCalls == (recoveredPin == false ? 1 : 0),
+        "Retry pin service once; only a verified unpinned window can move");
+}
+
 f = new Fixture(tracked: false);
 f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
 f.Manager.MaximizeToDesktop(f.Hwnd);
@@ -455,19 +510,65 @@ f.Manager.MaximizeToDesktop(f.Hwnd);
 f.Window.Cloak = 2;
 timer = FormsTimer.Running.Single();
 int reads = f.Vds.DesktopReads;
-for (int tick = 0; tick < 4; tick++)
+for (int tick = 0; tick < 8; tick++)
 {
     f.Now += 250;
     timer.Fire();
 }
 Check(NativeMethods.ShowCalls == 0 && FormsTimer.Running.Count == 0 && f.Vds.DesktopReads == reads,
-    "Persistent cloak expires after one second without querying the Shell");
+    "Persistent cloak expires after the bounded slide extension without querying the Shell");
 f.Manager.RetryPendingCleanup(f.Now);
 Check(f.Vds.RemoveCalls == 0 && f.Manager.HasPendingCleanup, "Do not remove a desktop mid-animation");
 f.Window.Cloak = 0;
 f.Now += 1001;
 f.Manager.RetryPendingCleanup(f.Now);
 Check(f.Tracker.Count == 0, "Cleanup resumes after the animation without a location event");
+
+f = new Fixture(tracked: false);
+f.Manager.MaximizeToDesktop(f.Hwnd);
+timer = FormsTimer.Running.Single();
+f.Window.Cloak = 2;
+NativeMethods.Foreground = 2222;
+for (int tick = 0; tick < 4; tick++) { f.Now += 250; timer.Fire(); }
+f.Window.Cloak = 0;
+f.Now += 250;
+timer.Fire();
+Check(NativeMethods.ShowCalls == 0 && FormsTimer.Running.Count == 1,
+    "A slow slide can uncloak before foreground activation without stealing focus");
+NativeMethods.Foreground = f.Hwnd;
+f.Now += 250;
+timer.Fire();
+Check(NativeMethods.ShowCalls == 1 && !f.Manager.HasPendingCleanup, "Late activation completes the intended maximize");
+
+f = new Fixture(tracked: false);
+f.Vds.DuringSwitch = () => NativeMethods.Foreground = 2222;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+NativeMethods.Foreground = 2222;
+timer = FormsTimer.Running.Single();
+f.Now += 250;
+timer.Fire();
+NativeMethods.Foreground = f.Hwnd;
+f.Now += 250;
+timer.Fire();
+Check(NativeMethods.ShowCalls == 1 && !f.Manager.HasPendingCleanup,
+    "Activation can arrive late even when the first sample is already uncloaked");
+
+foreach (bool moveSucceeded in new[] { false, true })
+{
+    f = new Fixture(tracked: false);
+    f.Vds.MoveSucceeds = moveSucceeded;
+    f.Vds.SwitchSucceeds = false;
+    f.Vds.RemoveSucceeds = false;
+    f.Manager.MaximizeToDesktop(f.Hwnd);
+    Check(f.Manager.HasPendingCleanup && TrackerPersistence.Saved.Count == 1 && f.Vds.Desktops.Count == 3,
+        "Failed rollback keeps the temporary desktop recoverable");
+    f.Vds.RemoveSucceeds = true;
+    f.Now += 1001;
+    f.Manager.CleanupStaleEntries();
+    Check(f.Vds.Desktops.Count == 2 && f.Tracker.Count == 0 && TrackerPersistence.Saved.Count == 0
+        && NativeMethods.PlacementWrites == 0 && NativeMethods.ForegroundWrites == 0,
+        "Rollback retry removes only the new desktop without touching window state");
+}
 
 f = new Fixture(tracked: false);
 f.Vds.MoveSucceeds = false;

@@ -60,17 +60,7 @@ internal sealed class VirtualDesktopService : IDisposable
             _viewCollection = (IApplicationViewCollection)shell.QueryService(
                 ref viewCollGuid, ref viewCollGuid);
 
-            // Pin support — query IVirtualDesktopPinnedApps
-            try
-            {
-                var pinnedGuid = typeof(IVirtualDesktopPinnedApps).GUID;
-                _pinnedApps = (IVirtualDesktopPinnedApps)shell.QueryService(
-                    ref Unsafe.AsRef(ComGuids.CLSID_VirtualDesktopPinnedApps), ref pinnedGuid);
-            }
-            catch
-            {
-                Trace.WriteLine("VirtualDesktopService: IVirtualDesktopPinnedApps not available.");
-            }
+            ConnectPinService(shell);
 
             Trace.WriteLine("VirtualDesktopService: COM initialized successfully.");
             return true;
@@ -299,7 +289,7 @@ internal sealed class VirtualDesktopService : IDisposable
     /// A failed enumeration is not evidence that the desktop has been deleted.
     /// </summary>
     public bool RemoveDesktop(Guid desktopId, Guid preferredFallbackId, out Guid? currentBefore,
-        Func<bool>? canRemove = null)
+        Func<bool>? canRemove = null, Func<IVirtualDesktop, bool>? switchBack = null)
     {
         currentBefore = null;
         var manager = _managerInternal;
@@ -349,8 +339,13 @@ internal sealed class VirtualDesktopService : IDisposable
             // Shell migrates this desktop's views to the fallback. A hidden tray
             // window need not expose a movable IApplicationView to our process.
             // COM calls above may have pumped messages, invalidating this decision.
-            if (canRemove != null && !canRemove()) return false;
-            if (!ReferenceEquals(_managerInternal, manager)) return false;
+            if (switchBack != null && currentId == desktopId)
+            {
+                // Lookup may have pumped a user switch. Never switch away from another desktop.
+                if (GetCurrentDesktopId() != desktopId || !ReferenceEquals(_managerInternal, manager)
+                    || (canRemove != null && !canRemove()) || !switchBack(fallback)) return false;
+            }
+            if (!ReferenceEquals(_managerInternal, manager) || (canRemove != null && !canRemove())) return false;
             currentBefore = currentId;
             manager.RemoveDesktop(desktop, fallback);
             Trace.WriteLine($"VirtualDesktopService: Removed {desktopId}; fallback={selectedId}");
@@ -404,9 +399,46 @@ internal sealed class VirtualDesktopService : IDisposable
         }
     }
 
-    /// <summary>
-    /// Null means the Shell could not verify pin state.
-    /// </summary>
+    private bool ConnectPinService(IServiceProvider10 shell)
+    {
+        try
+        {
+            var pinnedGuid = typeof(IVirtualDesktopPinnedApps).GUID;
+            var service = (IVirtualDesktopPinnedApps)shell.QueryService(
+                ref Unsafe.AsRef(ComGuids.CLSID_VirtualDesktopPinnedApps), ref pinnedGuid);
+            if (_pinnedApps != null) Marshal.ReleaseComObject(_pinnedApps);
+            _pinnedApps = service;
+            return service != null;
+        }
+        catch (Exception ex)
+        {
+            LogFailure(nameof(ConnectPinService), ex);
+            return false;
+        }
+    }
+
+    public bool ReconnectPinService()
+    {
+        if (!IsInitialized) return false;
+        IServiceProvider10? shell = null;
+        try
+        {
+            shell = (IServiceProvider10)Activator.CreateInstance(
+                Type.GetTypeFromCLSID(ComGuids.CLSID_ImmersiveShell)!)!;
+            return ConnectPinService(shell);
+        }
+        catch (Exception ex)
+        {
+            LogFailure(nameof(ReconnectPinService), ex);
+            return false;
+        }
+        finally
+        {
+            if (shell != null) Marshal.ReleaseComObject(shell);
+        }
+    }
+
+    /// <summary>Null means the Shell could not verify pin state.</summary>
     public bool? IsWindowPinned(IntPtr hwnd, bool includeApp = false)
     {
         IApplicationView? view = null;
