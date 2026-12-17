@@ -101,6 +101,73 @@ void QueueNativeClick(Control ui, FullScreenManager manager, WindowIdentity wind
         manager.NormalClicks.Remember(window, time, maximized);
     });
 }
+{
+    NativeMethods.Reset();
+    TestEnvironment.TickCount64 = 10_000;
+    NativeMethods.Foreground = a.Hwnd;
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    var ui = new Control();
+    var manager = new FullScreenManager();
+    var tracker = new FullScreenTracker();
+    var settings = new AppSettings { DetectWindowMaximization = false };
+    using var monitor = new WindowMonitor(manager, tracker, ui, settings);
+    monitor.Start();
+    foreach (uint type in new[] { NativeMethods.EVENT_SYSTEM_FOREGROUND, NativeMethods.EVENT_OBJECT_SHOW,
+        NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, NativeMethods.EVENT_SYSTEM_MOVESIZESTART,
+        NativeMethods.EVENT_SYSTEM_MOVESIZEEND, NativeMethods.EVENT_OBJECT_DESTROY })
+        NativeMethods.Fire(type, a.Hwnd);
+    Check(NativeMethods.ForegroundReads == 0 && NativeMethods.Snapshots == 0 && ui.Pending == 0,
+        "Disabled detection skips startup sampling and unrelated window events");
+
+    void Detect(bool enabled)
+    {
+        settings.DetectWindowMaximization = enabled;
+        monitor.ResetDetection();
+    }
+    Detect(true);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 1, "Enabling detection seeds the normal foreground window");
+    Detect(false);
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    Detect(true);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    Ready(ui, a);
+    Check(manager.Maximized.Count == 0, "Re-enabling cannot replay an old queued event");
+
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    ui.Drain();
+    manager.NormalClicks.Remember(b, 10_000, true);
+    Detect(false);
+    TestEnvironment.TickCount64 += 250;
+    Timer.FireAll();
+    Check(manager.Maximized.Count == 0 && !manager.NormalClicks.HasIntent(b.Hwnd),
+        "Disabling cancels pending automatic maximizes and old click intent");
+
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    Detect(true);
+    Detect(false);
+    ui.Drain();
+    Timer.FireAll();
+    Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }), "Tracked restore survives settings changes");
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_DESTROY, b.Hwnd);
+    ui.Drain();
+    Timer.FireAll();
+    Check(manager.Destroyed.SequenceEqual(new[] { b.Hwnd }), "Tracked destroy works with detection off");
+
+    Detect(true);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Ready(ui, a);
+    Check(manager.Maximized.Count == 0, "Enabling on an already maximized window only seeds a baseline");
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Ready(ui, a);
+    Check(manager.Maximized.SequenceEqual(new[] { a.Hwnd }), "Fresh transitions work after re-enabling");
+}
 Scenario((ui, manager, tracker) =>
 {
     NativeMethods.Windows[a.Hwnd] = Max(a);

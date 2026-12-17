@@ -35,6 +35,15 @@ The app runs in the system tray. Right-click the tray icon for options:
 
 The app auto-detects your Windows build and selects the correct COM vtable layout. If a future Windows update breaks things, the app enters degraded mode and checks for updates automatically.
 
+### Choosing how to maximize
+
+Open **Settings → Maximize triggers**. Both options are enabled by default. Changes take effect when you press **OK**.
+
+- **Intercept maximize button clicks** runs a system-wide mouse hook for direct button toggles. Turning this off stops the hook and its thread.
+- **Automatically detect window maximization** watches for the active window to become maximized. This can include a native button click even with interception off. Both triggers use Shift by default. Check **Hold Shift for a normal maximize instead** to reverse the modifier.
+
+Turn both options off to use only the hotkey. Windows already on temporary desktops still return when restored or closed.
+
 ### Shift+Click Compatibility
 
 Shift+Click works wherever Windows 11 Snap Layouts works — apps that correctly handle `WM_NCHITTEST` and return `HTMAXBUTTON`. This includes:

@@ -16,6 +16,7 @@ internal sealed class SettingsDialog : Form
     private readonly CheckBox _chkPinCtrl, _chkPinAlt, _chkPinShift, _chkPinWin;
     private readonly ComboBox _cmbPinKey;
 
+    private readonly CheckBox _chkInterceptMaximizeButton, _chkDetectWindowMaximization;
     private readonly CheckBox _chkInvertShiftClick;
     private readonly CheckBox _chkShowSwitchPopup;
     private readonly CheckBox _chkAnimateDesktopSwitches;
@@ -64,6 +65,31 @@ internal sealed class SettingsDialog : Form
             AddHotkeyRow(grpPin, settings.PinHotkeyModifiers, settings.PinHotkeyKey);
         y += grpPin.Height + 12;
 
+        var triggers = new GroupBox
+        {
+            Text = "Maximize triggers (uncheck both for hotkey only)",
+            Location = new Point(margin, y),
+            Size = new Size(grpW, 88),
+        };
+        _chkInterceptMaximizeButton = new CheckBox
+        {
+            Text = "Intercept maximize button clicks (global mouse hook)",
+            AutoSize = true,
+            Checked = settings.InterceptMaximizeButton,
+            Location = new Point(10, 24),
+        };
+        _chkDetectWindowMaximization = new CheckBox
+        {
+            Text = "Automatically detect window maximization",
+            AutoSize = true,
+            Checked = settings.DetectWindowMaximization,
+            Location = new Point(10, 54),
+        };
+        triggers.Controls.Add(_chkInterceptMaximizeButton);
+        triggers.Controls.Add(_chkDetectWindowMaximization);
+        Controls.Add(triggers);
+        y += triggers.Height + 12;
+
         // Behavior group
         var grpBehavior = new GroupBox { Text = "Behavior", Location = new Point(margin, y), Size = new Size(grpW, 124) };
         Controls.Add(grpBehavior);
@@ -75,15 +101,19 @@ internal sealed class SettingsDialog : Form
             Location = new Point(10, 24),
         };
         grpBehavior.Controls.Add(_chkShowSwitchPopup);
-        // Existing checkbox for InvertShiftClick
         _chkInvertShiftClick = new CheckBox
         {
-            Text = "Shift+Click performs a normal maximize instead",
+            Text = "Hold Shift for a normal maximize instead",
             AutoSize = true,
             Checked = settings.InvertShiftClick,
             Location = new Point(10, 54),
         };
         grpBehavior.Controls.Add(_chkInvertShiftClick);
+        void UpdateShiftOption() => _chkInvertShiftClick.Enabled =
+            _chkInterceptMaximizeButton.Checked || _chkDetectWindowMaximization.Checked;
+        _chkInterceptMaximizeButton.CheckedChanged += (_, _) => UpdateShiftOption();
+        _chkDetectWindowMaximization.CheckedChanged += (_, _) => UpdateShiftOption();
+        UpdateShiftOption();
         _chkAnimateDesktopSwitches = new CheckBox
         {
             Text = "Animate desktop switches",
@@ -206,6 +236,8 @@ internal sealed class SettingsDialog : Form
         _chkPinWin.Checked   = false;
         _cmbPinKey.SelectedIndex = Array.FindIndex(SupportedKeys, k => k.Vk == NativeMethods.VK_P);
 
+        _chkInterceptMaximizeButton.Checked = true;
+        _chkDetectWindowMaximization.Checked = true;
         _chkShowSwitchPopup.Checked = true;
         _chkAnimateDesktopSwitches.Checked = true;
         _chkInvertShiftClick.Checked = false;
@@ -270,6 +302,8 @@ internal sealed class SettingsDialog : Form
         _settings.HotkeyKey          = _cmbHotkeyKey.SelectedIndex >= 0 ? SupportedKeys[_cmbHotkeyKey.SelectedIndex].Vk : NativeMethods.VK_X;
         _settings.PinHotkeyModifiers = BuildModifiers(_chkPinCtrl, _chkPinAlt, _chkPinShift, _chkPinWin);
         _settings.PinHotkeyKey       = _cmbPinKey.SelectedIndex >= 0 ? SupportedKeys[_cmbPinKey.SelectedIndex].Vk : NativeMethods.VK_P;
+        _settings.InterceptMaximizeButton = _chkInterceptMaximizeButton.Checked;
+        _settings.DetectWindowMaximization = _chkDetectWindowMaximization.Checked;
         _settings.ShowSwitchPopup    = _chkShowSwitchPopup.Checked;
         _settings.AnimateDesktopSwitches = _chkAnimateDesktopSwitches.Checked;
         _settings.InvertShiftClick   = _chkInvertShiftClick.Checked;

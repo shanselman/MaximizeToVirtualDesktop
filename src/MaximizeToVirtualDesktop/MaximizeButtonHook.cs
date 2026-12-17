@@ -42,7 +42,7 @@ internal sealed class MaximizeButtonHook : IDisposable
 
     public void Install()
     {
-        if (_disposed || _hookThread != null) return;
+        if (_disposed || _hookThread != null || !_settings.InterceptMaximizeButton) return;
 
         // Not disposed here: after a timeout the hook thread may still signal it later.
         var ready = new ManualResetEventSlim();
@@ -107,14 +107,15 @@ internal sealed class MaximizeButtonHook : IDisposable
             // Normal mode:   Shift+Click  → virtual desktop
             // Inverted mode: plain Click  → virtual desktop, Shift+Click → normal maximize
             // Skip the cross-process hit test entirely for plain clicks in normal mode.
-            if (shiftHeld || inverted)
+            bool native = inverted && shiftHeld;
+            if ((shiftHeld || inverted) && (!native || _settings.DetectWindowMaximization))
             {
                 // WH_MOUSE_LL supplies a blittable structure valid for this callback.
                 // Copy it before the hit test. Only values may cross to the UI thread.
                 var hookStruct = *(NativeMethods.MSLLHOOKSTRUCT*)lParam;
                 var hitWindow = NativeMethods.WindowFromPoint(hookStruct.pt);
                 if (hitWindow != IntPtr.Zero && IsClickOnMaximizeButton(hitWindow, hookStruct.pt)
-                    && PostMaximizeClick(hitWindow, hookStruct.time, native: inverted && shiftHeld))
+                    && PostMaximizeClick(hitWindow, hookStruct.time, native))
                     return (IntPtr)1;
             }
         }
@@ -147,7 +148,8 @@ internal sealed class MaximizeButtonHook : IDisposable
             {
                 try
                 {
-                    if (_disposed || !NativeMethods.MatchesWindow(identity)) return;
+                    if (_disposed || (native && !_settings.DetectWindowMaximization)
+                        || !NativeMethods.MatchesWindow(identity)) return;
                     if (native) _manager.NormalClicks.Remember(identity, time, alreadyMaximized);
                     else _manager.Toggle(identity.Hwnd);
                 }

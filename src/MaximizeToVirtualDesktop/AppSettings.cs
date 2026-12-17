@@ -28,6 +28,9 @@ internal sealed class AppSettings
     /// <summary>Virtual key code for the pin hotkey.</summary>
     public uint PinHotkeyKey { get; set; } = NativeMethods.VK_P;
 
+    public bool InterceptMaximizeButton { get; set; } = true;
+    public bool DetectWindowMaximization { get; set; } = true;
+
     /// <summary>
     /// When true, any click on the maximize button sends the window to a virtual desktop.
     /// Shift+Click performs a normal maximize instead.
