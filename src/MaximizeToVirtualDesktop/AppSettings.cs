@@ -40,6 +40,7 @@ internal sealed class AppSettings
     public bool ShowSwitchPopup { get; set; } = true;
 
     public bool AnimateDesktopSwitches { get; set; } = true;
+    public bool AnimateWindowMaximization { get; set; } = false;
 
     public static AppSettings Load()
     {

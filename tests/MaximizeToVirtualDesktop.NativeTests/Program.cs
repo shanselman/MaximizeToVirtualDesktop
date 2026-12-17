@@ -21,6 +21,26 @@ finally
     popup.DestroyHandle();
 }
 
+// Probe only our own hidden window. Reading the transition flag is optional.
+if (NativeMethods.GetTransitionsDisabled(owner.Handle) == false
+    && NativeMethods.SetTransitionsDisabled(owner.Handle, true))
+{
+    try
+    {
+        if (NativeMethods.GetTransitionsDisabled(owner.Handle) != true)
+            throw new InvalidOperationException("DWM transition suppression did not take effect.");
+    }
+    finally
+    {
+        if (!NativeMethods.SetTransitionsDisabled(owner.Handle, false))
+            throw new InvalidOperationException("Could not restore the window's DWM transition policy.");
+    }
+    if (NativeMethods.GetTransitionsDisabled(owner.Handle) != false)
+        throw new InvalidOperationException("DWM transition policy changed after restoration.");
+    Console.WriteLine("PASS: window transition policy round-trip.");
+}
+else Console.WriteLine("SKIP: no readable, enabled and writable DWM transitions on the test window.");
+
 // ShellExecute gives cmd its own hidden console. Some terminal hosts don't expose one.
 using var cmd = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"))
 {

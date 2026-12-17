@@ -149,7 +149,7 @@ internal sealed class MaximizeButtonHook : IDisposable
                 {
                     if (_disposed || !NativeMethods.MatchesWindow(identity)) return;
                     if (native) _manager.NormalClicks.Remember(identity, time, alreadyMaximized);
-                    else _manager.Toggle(identity.Hwnd);
+                    else _manager.Toggle(identity.Hwnd, fromMaximizeButton: true);
                 }
                 finally { if (native) _manager.NormalClicks.EndPost(); }
             });

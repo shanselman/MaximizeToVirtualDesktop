@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/MaximizeToVirtualDesktop/AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="../../src/MaximizeToVirtualDesktop/FullScreenManager.cs" Link="FullScreenManager.cs" />
     <Compile Include="../../src/MaximizeToVirtualDesktop/FullScreenTracker.cs" Link="FullScreenTracker.cs" />
     <Compile Include="../../src/MaximizeToVirtualDesktop/NormalMaximizeIntent.cs" Link="NormalMaximizeIntent.cs" />

@@ -40,7 +40,7 @@ internal sealed class FullScreenManager
     /// <summary>
     /// Toggle: if window is tracked, restore it. Otherwise, maximize it to a new desktop.
     /// </summary>
-    public void Toggle(IntPtr hwnd)
+    public void Toggle(IntPtr hwnd, bool fromMaximizeButton = false)
     {
         RunOperation(() =>
         {
@@ -48,7 +48,7 @@ internal sealed class FullScreenManager
             if (NativeMethods.IsMoveSizeActive(NativeMethods.ReadWindowIdentity(hwnd))) return;
             NormalClicks.Forget(hwnd);
             if (_tracker.IsTracked(hwnd)) RestoreCore(hwnd);
-            else MaximizeToDesktopCore(hwnd);
+            else MaximizeToDesktopCore(hwnd, fromMaximizeButton);
         });
     }
 
@@ -72,7 +72,7 @@ internal sealed class FullScreenManager
     /// </summary>
     public void MaximizeToDesktop(IntPtr hwnd) => RunOperation(() => MaximizeToDesktopCore(hwnd));
 
-    private void MaximizeToDesktopCore(IntPtr hwnd)
+    private void MaximizeToDesktopCore(IntPtr hwnd, bool fromMaximizeButton = false)
     {
         // 1. Capture identity before the first Shell call. COM can pump messages.
         var identity = NativeMethods.ReadWindowIdentity(hwnd);
@@ -143,10 +143,13 @@ internal sealed class FullScreenManager
             return;
         }
 
-        // 6. Switch to the new desktop
+        // 6. When possible, let the Shell reveal an already maximized window.
+        bool animateWindow = _settings.AnimateWindowMaximization;
+        bool prepared = !animateWindow && TryMaximizeWhileCloaked(entry, fromMaximizeButton);
         if (!_vds.SwitchToDesktop(tempDesktop, _settings.AnimateDesktopSwitches))
         {
             Trace.WriteLine("FullScreenManager: Failed to switch desktop, rolling back.");
+            if (prepared) UndoPreparedMaximize(entry);
             var origDesktop = _vds.FindDesktop(originalDesktopId.Value);
             try
             {
@@ -167,19 +170,28 @@ internal sealed class FullScreenManager
         if (!NativeMethods.MatchesWindow(identity)) return;
 
         // 8. Only schedule a maximize if the window still needs one.
+        bool needsActivation = !NativeMethods.IsForegroundRoot(hwnd);
         var placement = NativeMethods.WINDOWPLACEMENT.Default;
         bool placementKnown = NativeMethods.GetWindowPlacement(hwnd, ref placement);
         if (!placementKnown || placement.showCmd != NativeMethods.SW_MAXIMIZE)
         {
+            // A restore or drag during the switch can precede Track and its first WinEvent.
+            if (prepared || (placementKnown
+                && !SameBounds(placement.rcNormalPosition, originalPlacement.rcNormalPosition)))
+            {
+                _pendingCleanup.TryAdd(hwnd, new CleanupRequest(entry, CleanupReason.ObservedRestore));
+                return;
+            }
             if (NativeMethods.IsWindowElevated(hwnd))
             {
                 Trace.WriteLine("FullScreenManager: Window is elevated, cannot maximize via UIPI.");
                 if (_settings.ShowSwitchPopup)
                     NotificationOverlay.ShowNotification("⚠ Elevated Window", "Press Win+↑ to maximize", hwnd);
             }
-            else ScheduleMaximize(entry, (placementKnown ? placement : originalPlacement).rcNormalPosition);
+            else ScheduleMaximize(entry, animateWindow, needsActivation);
         }
-        if (!NativeMethods.IsForegroundRoot(hwnd)) NativeMethods.SetForegroundWindow(hwnd);
+        if (!ReferenceEquals(_tracker.Get(hwnd), entry) || !NativeMethods.MatchesWindow(identity)) return;
+        if (needsActivation && !NativeMethods.IsForegroundRoot(hwnd)) NativeMethods.SetForegroundWindow(hwnd);
 
         if (_settings.ShowSwitchPopup)
         {
@@ -187,6 +199,51 @@ internal sealed class FullScreenManager
         }
         Trace.WriteLine($"FullScreenManager: Successfully moved window to desktop {tempDesktopId}");
     }
+
+    private bool TryMaximizeWhileCloaked(TrackingEntry entry, bool fromMaximizeButton)
+    {
+        const uint DwmCloakedShell = 2;
+        var hwnd = entry.Hwnd;
+        if (entry.OriginalPlacement.showCmd != NativeMethods.SW_SHOWNORMAL
+            || !NativeMethods.TryGetCloakFlags(hwnd, out uint cloak) || cloak != DwmCloakedShell
+            || _vds.GetCurrentDesktopId() != entry.OriginalDesktopId
+            || ReadPinState(hwnd, includeApp: true) != false
+            || _vds.GetDesktopIdForWindow(hwnd) != entry.TempDesktopId) return false;
+
+        // Shell calls can pump messages. Only the suppressed button-down belongs to us.
+        var placement = NativeMethods.WINDOWPLACEMENT.Default;
+        if (!NativeMethods.MatchesWindow(entry.Identity) || NativeMethods.IsWindowElevated(hwnd)
+            || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd)
+            || (!fromMaximizeButton && (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0)
+            || NativeMethods.IsMoveSizeActive(entry.Identity)
+            || !NativeMethods.TryGetCloakFlags(hwnd, out cloak) || cloak != DwmCloakedShell
+            || !NativeMethods.GetWindowPlacement(hwnd, ref placement)
+            || placement.showCmd != NativeMethods.SW_SHOWNORMAL
+            || !SameBounds(placement.rcNormalPosition, entry.OriginalPlacement.rcNormalPosition)) return false;
+
+        placement.showCmd = NativeMethods.SW_MAXIMIZE;
+        if (!NativeMethods.SetWindowPlacement(hwnd, ref placement)) return false;
+        return !NativeMethods.GetWindowPlacement(hwnd, ref placement) || placement.showCmd == NativeMethods.SW_MAXIMIZE;
+    }
+
+    private static void UndoPreparedMaximize(TrackingEntry entry)
+    {
+        var hwnd = entry.Hwnd;
+        var current = NativeMethods.WINDOWPLACEMENT.Default;
+        var original = entry.OriginalPlacement;
+        // The window may still be on the inactive desktop.
+        original.showCmd = NativeMethods.SW_SHOWNOACTIVATE;
+        if (!NativeMethods.MatchesWindow(entry.Identity) || !NativeMethods.IsWindowVisible(hwnd)
+            || NativeMethods.IsIconic(hwnd) || NativeMethods.IsMoveSizeActive(entry.Identity)
+            || !NativeMethods.GetWindowPlacement(hwnd, ref current) || current.showCmd != NativeMethods.SW_MAXIMIZE
+            || !SameBounds(current.rcNormalPosition, original.rcNormalPosition)) return;
+
+        if (!NativeMethods.SetWindowPlacement(hwnd, ref original))
+            Trace.WriteLine("FullScreenManager: Could not restore placement after a failed desktop switch.");
+    }
+
+    private static bool SameBounds(NativeMethods.RECT a, NativeMethods.RECT b)
+        => a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
 
     private void RollBackDesktop(TrackingEntry entry)
     {
@@ -200,46 +257,50 @@ internal sealed class FullScreenManager
         => _pendingMaximizes.TryGetValue(entry.Hwnd, out var pending)
             && ReferenceEquals(pending.Entry, entry);
 
-    private void ScheduleMaximize(TrackingEntry entry, NativeMethods.RECT before)
+    private void ScheduleMaximize(TrackingEntry entry, bool animateWindow, bool waitingForActivation)
     {
-        // Let the Shell settle after the switch without sleeping on the STA.
-        // This also works if installing the WinEvent monitor failed.
-        var timer = new System.Windows.Forms.Timer { Interval = 250 };
-        long expires = _tickCount() + 1000;
-        bool waitingForActivation = !NativeMethods.IsForegroundRoot(entry.Hwnd);
+        // Only space out two visible animations. Otherwise try immediately, with
+        // a short bounded retry if the Shell hasn't activated the window yet.
+        const int slideDelayMs = 250;
+        bool defer = animateWindow && _settings.AnimateDesktopSwitches;
+        var timer = new System.Windows.Forms.Timer { Interval = defer ? slideDelayMs : 32 };
+        long start = _tickCount();
+        long expires = start + 1000;
         bool slideExtended = false;
         _pendingMaximizes.Add(entry.Hwnd, (entry, timer));
+        void Attempt()
+        {
+            long now = _tickCount();
+            var result = now > expires ? MaximizeResult.Cancel
+                : TryCompleteMaximize(entry, expires, waitingForActivation, animateWindow,
+                    switchPending: !defer && now - start < slideDelayMs);
+            if (result == MaximizeResult.Sliding)
+            {
+                // Grant one bounded extension, not a fresh deadline on every tick.
+                if (!slideExtended) expires += 1000;
+                slideExtended = true;
+                waitingForActivation = true;
+                result = MaximizeResult.Retry;
+            }
+            if (result == MaximizeResult.Retry && _tickCount() < expires) return;
+            CancelMaximize(entry);
+            // Focus changes and timer expiry need not produce another location event.
+            if (result != MaximizeResult.Done && ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
+                _pendingCleanup.TryAdd(entry.Hwnd, new CleanupRequest(entry, CleanupReason.ObservedRestore));
+        }
+        if (!defer) Attempt();
+        if (!IsMaximizePending(entry)) return;
         timer.Tick += (_, _) =>
         {
-            if (!IsMaximizePending(entry)) return;
-            if (_operationInProgress) return;
-            RunOperation(() =>
-            {
-                var result = _tickCount() > expires ? MaximizeResult.Cancel
-                    : TryCompleteMaximize(entry, before, expires, waitingForActivation);
-                if (result == MaximizeResult.Sliding)
-                {
-                    // Grant one bounded extension, not a fresh deadline on every tick.
-                    if (!slideExtended) expires += 1000;
-                    slideExtended = true;
-                    waitingForActivation = true;
-                    result = MaximizeResult.Retry;
-                }
-                if (result == MaximizeResult.Retry && _tickCount() < expires) return;
-                CancelMaximize(entry);
-                // Focus changes and timer expiry need not produce another location event.
-                // Let the next lifecycle scan recheck placement without overriding another request.
-                if (result != MaximizeResult.Done && ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
-                    _pendingCleanup.TryAdd(entry.Hwnd, new CleanupRequest(entry, CleanupReason.ObservedRestore));
-            });
+            if (IsMaximizePending(entry) && !_operationInProgress) RunOperation(Attempt);
         };
         timer.Start();
     }
 
     private enum MaximizeResult { Done, Cancel, Retry, Sliding }
 
-    private MaximizeResult TryCompleteMaximize(TrackingEntry entry, NativeMethods.RECT before, long expires,
-        bool waitingForActivation)
+    private MaximizeResult TryCompleteMaximize(TrackingEntry entry, long expires,
+        bool waitingForActivation, bool animateWindow, bool switchPending)
     {
         var hwnd = entry.Hwnd;
         if (!ReferenceEquals(_tracker.Get(hwnd), entry)
@@ -255,6 +316,8 @@ internal sealed class FullScreenManager
         if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0)
             return MaximizeResult.Retry;
         if (_vds.GetCurrentDesktopId() is not { } active) return MaximizeResult.Retry;
+        // The first sample can precede the Shell updating its current desktop.
+        if (switchPending && active == entry.OriginalDesktopId) return MaximizeResult.Retry;
         if (active != entry.TempDesktopId) return MaximizeResult.Cancel;
         if (ReadPinState(hwnd, includeApp: true) != false) return MaximizeResult.Cancel;
         if (_vds.GetDesktopIdForWindow(hwnd) is not { } desktop) return MaximizeResult.Retry;
@@ -273,11 +336,16 @@ internal sealed class FullScreenManager
         if (!NativeMethods.TryGetCloakFlags(hwnd, out cloak) || cloak != 0
             || !NativeMethods.GetWindowPlacement(hwnd, ref current)) return MaximizeResult.Retry;
         if (current.showCmd == NativeMethods.SW_MAXIMIZE) return MaximizeResult.Done;
-        var bounds = current.rcNormalPosition;
-        if (bounds.Left != before.Left || bounds.Top != before.Top
-            || bounds.Right != before.Right || bounds.Bottom != before.Bottom)
-            return MaximizeResult.Cancel;
-        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_MAXIMIZE);
+        if (!SameBounds(current.rcNormalPosition, entry.OriginalPlacement.rcNormalPosition)) return MaximizeResult.Cancel;
+        bool suppressed = !animateWindow && NativeMethods.GetTransitionsDisabled(hwnd) == false
+            && NativeMethods.SetTransitionsDisabled(hwnd, true);
+        try { NativeMethods.ShowWindow(hwnd, NativeMethods.SW_MAXIMIZE); }
+        finally
+        {
+            if (suppressed && NativeMethods.MatchesWindow(entry.Identity)
+                && !NativeMethods.SetTransitionsDisabled(hwnd, false))
+                Trace.WriteLine("FullScreenManager: Could not restore window transitions.");
+        }
         return MaximizeResult.Done;
     }
 

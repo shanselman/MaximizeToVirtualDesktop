@@ -1,3 +1,4 @@
+using System.Text.Json;
 using MaximizeToVirtualDesktop;
 using MaximizeToVirtualDesktop.Interop;
 using FormsTimer = System.Windows.Forms.Timer;
@@ -7,6 +8,20 @@ void Check(bool value, string message)
 {
     assertions++;
     if (!value) throw new InvalidOperationException(message);
+}
+
+var defaults = new AppSettings();
+Check(defaults.AnimateDesktopSwitches && !defaults.AnimateWindowMaximization,
+    "New settings enable only the desktop slide");
+var legacy = JsonSerializer.Deserialize<AppSettings>("""{"AnimateDesktopSwitches":false}""")!;
+Check(!legacy.AnimateDesktopSwitches && !legacy.AnimateWindowMaximization,
+    "Older settings preserve disabled slides and default to instant maximization");
+foreach (var (slide, zoom) in new[] { (false, false), (false, true), (true, false), (true, true) })
+{
+    var settings = new AppSettings { AnimateDesktopSwitches = slide, AnimateWindowMaximization = zoom };
+    var roundTrip = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!;
+    Check(roundTrip.AnimateDesktopSwitches == slide && roundTrip.AnimateWindowMaximization == zoom,
+        $"Animation settings round-trip independently (slide={slide}, zoom={zoom})");
 }
 
 var f = new Fixture();
@@ -389,13 +404,140 @@ f.Manager.MaximizeToDesktop(f.Hwnd);
 Check(f.Tracker.Count == 1 && FormsTimer.Running.Count == 0 && NativeMethods.ShowCalls == 0,
     "An elevated window is tracked without a delayed maximize");
 
-f = new Fixture(tracked: false);
-f.Settings.AnimateDesktopSwitches = false;
-f.Manager.MaximizeToDesktop(f.Hwnd);
-Check(f.Vds.LastSwitchAnimated == false && f.Tracker.Count == 1,
-    "Opting out switches directly without losing desktop tracking");
+foreach (bool slide in new[] { true, false })
+foreach (bool animateWindow in new[] { false, true })
+{
+    f = new Fixture(tracked: false);
+    f.Settings.AnimateDesktopSwitches = slide;
+    f.Settings.AnimateWindowMaximization = animateWindow;
+    var original = new NativeMethods.RECT(100, 50, 800, 600);
+    f.Window.Placement.rcNormalPosition = original;
+    f.Vds.AfterMove = () => f.Window.Cloak = 2;
+    f.Vds.DuringSwitch = () =>
+    {
+        Check((f.Window.Placement.showCmd == NativeMethods.SW_MAXIMIZE) == !animateWindow,
+            $"Prepare the cloaked window only when zoom is off (slide={slide}, zoom={animateWindow})");
+        f.Window.Cloak = 0;
+    };
+    f.Manager.Toggle(f.Hwnd);
+    Check(f.Vds.LastSwitchAnimated == slide && f.Tracker.Count == 1, "The slide preference is independent");
+    Check(FormsTimer.Running.Count == (slide && animateWindow ? 1 : 0), "Only two animations need spacing");
+    if (slide && animateWindow) { f.Now += 250; FormsTimer.Running.Single().Fire(); }
+    Check(f.Window.Placement.showCmd == NativeMethods.SW_MAXIMIZE
+        && NativeMethods.ShowCalls + NativeMethods.PlacementWrites == 1 && NativeMethods.TransitionWrites == 0,
+        "Maximize exactly once without touching transition attributes on the prepared or animated path");
+    f.Vds.DuringSwitch = null;
+    f.Manager.Toggle(f.Hwnd);
+    Check(f.Window.Desktop == f.Original && f.Window.Placement.showCmd == NativeMethods.SW_SHOWNORMAL
+        && f.Window.Placement.rcNormalPosition == original, "Toggle restores the original window rectangle");
+}
 
 f = new Fixture(tracked: false);
+f.Vds.AfterMove = () => f.Window.Cloak = 2;
+f.Vds.SwitchSucceeds = false;
+f.Manager.Toggle(f.Hwnd);
+Check(f.Window.Desktop == f.Original && f.Window.Placement.showCmd == NativeMethods.SW_SHOWNORMAL
+    && NativeMethods.PlacementWrites == 2 && f.Tracker.Count == 0, "A failed switch undoes pre-maximization");
+
+foreach (var (reason, change) in new (string, Action<Fixture>)[]
+{
+    ("app cloak", x => x.Window.Cloak = 1),
+    ("inherited cloak", x => x.Window.Cloak = 4),
+    ("elevated", x => x.Window.Elevated = true),
+    ("hidden", x => x.Window.Visible = false),
+    ("minimized", x => x.Window.Minimized = true),
+    ("dragging", x => x.Window.Moving = true),
+    ("changed bounds", x => x.Window.Placement.rcNormalPosition.Top++),
+    ("pinned", x => x.Vds.AppPinned = true),
+    ("changed desktop", x => x.Window.Desktop = x.Other),
+    ("reused handle", x => x.Window.ThreadId++),
+})
+{
+    f = new Fixture(tracked: false);
+    f.Vds.AfterMove = () => { f.Window.Cloak = 2; change(f); };
+    f.Manager.Toggle(f.Hwnd);
+    Check(NativeMethods.PlacementWrites == 0 && NativeMethods.ShowCalls == 0,
+        $"Skip pre-maximization for {reason}");
+}
+
+f = new Fixture(tracked: false);
+f.Vds.AfterMove = () => f.Window.Cloak = 2;
+f.Vds.DuringSwitch = () =>
+{
+    f.Window.Cloak = 0;
+    f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+    f.Window.Placement.rcNormalPosition.Left = 75;
+};
+f.Manager.Toggle(f.Hwnd);
+Check(NativeMethods.ShowCalls == 0 && f.Manager.HasPendingCleanup && FormsTimer.Running.Count == 0,
+    "A restore during the slide supersedes the prepared maximize");
+f.Vds.DuringSwitch = null;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 0 && f.Window.Placement.rcNormalPosition.Left == 75,
+    "Cleanup keeps the rectangle chosen during the slide");
+
+foreach (bool interceptedClick in new[] { false, true })
+{
+    f = new Fixture(tracked: false);
+    NativeMethods.MouseDown = true;
+    f.Vds.AfterMove = () => f.Window.Cloak = 2;
+    f.Vds.DuringSwitch = () => f.Window.Cloak = 0;
+    f.Manager.Toggle(f.Hwnd, fromMaximizeButton: interceptedClick);
+    Check(NativeMethods.PlacementWrites == (interceptedClick ? 1 : 0) && NativeMethods.ShowCalls == 0,
+        "Only an intercepted maximize click may prepare the window with the mouse held");
+    if (!interceptedClick)
+    {
+        NativeMethods.MouseDown = false;
+        FormsTimer.Running.Single().Fire();
+        Check(NativeMethods.ShowCalls == 1, "A hotkey during mouse input waits for release");
+    }
+}
+
+f = new Fixture(tracked: false);
+f.Vds.DuringSwitch = () => f.Vds.DuringRead = () => NativeMethods.Foreground = 2222;
+f.Manager.Toggle(f.Hwnd);
+Check(NativeMethods.ForegroundWrites == 0 && NativeMethods.ShowCalls == 0 && NativeMethods.Foreground == 2222,
+    "An immediate maximize must not steal focus after a Shell call");
+
+f = new Fixture(tracked: false);
+f.Vds.DuringSwitch = () => f.Vds.Current = f.Original;
+f.Manager.Toggle(f.Hwnd);
+Check(NativeMethods.ShowCalls == 0 && FormsTimer.Running.Count == 1,
+    "The Shell can still report the original desktop immediately after switching");
+f.Vds.Current = f.Window.Desktop;
+FormsTimer.Running.Single().Fire();
+Check(NativeMethods.ShowCalls == 1, "The first ready tick maximizes the target");
+
+foreach (bool? disabled in new bool?[] { true, false, null })
+{
+    f = new Fixture(tracked: false);
+    f.Window.TransitionsDisabled = disabled;
+    NativeMethods.DuringShow = () => Check(f.Window.TransitionsDisabled != false,
+        "Suppress the fallback transition only when the prior value is known");
+    f.Manager.Toggle(f.Hwnd);
+    Check(NativeMethods.ShowCalls == 1 && FormsTimer.Running.Count == 0
+        && f.Window.TransitionsDisabled == disabled && NativeMethods.TransitionWrites == (disabled == false ? 2 : 0),
+        "An uncloaked target is maximized immediately and its original transition policy is preserved");
+}
+
+f = new Fixture(tracked: false);
+NativeMethods.DuringShow = () => f.Window.ThreadId++;
+f.Manager.Toggle(f.Hwnd);
+Check(NativeMethods.TransitionWrites == 1 && NativeMethods.ForegroundWrites == 0,
+    "Do not reset DWM attributes on a reused handle");
+
+f = new Fixture(tracked: false);
+f.Vds.AfterMove = () => { f.Window.Cloak = 2; f.Window.PlacementRejected = true; };
+f.Manager.Toggle(f.Hwnd);
+var retry = FormsTimer.Running.Single();
+Check(retry.Interval < 250 && NativeMethods.ShowCalls == 0 && NativeMethods.PlacementWrites == 1,
+    "Rejected preparation waits for a safe foreground window without the animation delay");
+f.Window.Cloak = 0;
+retry.Fire();
+retry.Fire();
+Check(NativeMethods.ShowCalls == 1 && FormsTimer.Running.Count == 0, "The fast fallback also runs once");
+
+f = new Fixture(tracked: false, animateMaximize: true);
 f.Manager.MaximizeToDesktop(f.Hwnd);
 var pending = f.Tracker.Get(f.Hwnd)!;
 Check(f.Vds.LastSwitchAnimated == true, "Maximize requests the native slide by default");
@@ -432,7 +574,7 @@ foreach (var (scenario, interrupt) in new (string, Action<Fixture>)[]
     ("slow Shell call", x => x.Vds.DuringRead = () => x.Now += 1000),
 })
 {
-    f = new Fixture(tracked: false);
+    f = new Fixture(tracked: false, animateMaximize: true);
     f.Manager.MaximizeToDesktop(f.Hwnd);
     timer = FormsTimer.Running.Single();
     interrupt(f);
@@ -451,7 +593,7 @@ foreach (var (scenario, interrupt) in new (string, Action<Fixture>)[]
     ("timer expiry", x => x.Now += 1001),
 })
 {
-    f = new Fixture(tracked: false);
+    f = new Fixture(tracked: false, animateMaximize: true);
     f.Manager.MaximizeToDesktop(f.Hwnd);
     interrupt(f);
     var current = f.Vds.Current;
@@ -466,7 +608,7 @@ foreach (var (scenario, interrupt) in new (string, Action<Fixture>)[]
         $"Cancellation after {scenario} respects new focus and placement");
 }
 
-f = new Fixture(tracked: false);
+f = new Fixture(tracked: false, animateMaximize: true);
 f.Manager.MaximizeToDesktop(f.Hwnd);
 NativeMethods.Foreground = 2222;
 FormsTimer.Running.Single().Fire();
@@ -484,7 +626,7 @@ foreach (var (condition, change) in new (string, Action<Fixture, bool>)[]
     ("unknown placement", (x, wait) => x.Window.PlacementUnavailable = wait),
 })
 {
-    f = new Fixture(tracked: false);
+    f = new Fixture(tracked: false, animateMaximize: true);
     f.Manager.MaximizeToDesktop(f.Hwnd);
     timer = FormsTimer.Running.Single();
     change(f, true);
@@ -497,7 +639,7 @@ foreach (var (condition, change) in new (string, Action<Fixture, bool>)[]
     Check(NativeMethods.ShowCalls == 1 && FormsTimer.Running.Count == 0, $"Resume after {condition}");
 }
 
-f = new Fixture(tracked: false);
+f = new Fixture(tracked: false, animateMaximize: true);
 f.Vds.DuringSwitch = () => f.Window.PlacementUnavailable = true;
 f.Manager.MaximizeToDesktop(f.Hwnd);
 f.Window.PlacementUnavailable = false;
@@ -505,7 +647,7 @@ f.Now += 250;
 FormsTimer.Running.Single().Fire();
 Check(NativeMethods.ShowCalls == 1, "A transient placement failure after switch can recover");
 
-f = new Fixture(tracked: false);
+f = new Fixture(tracked: false, animateMaximize: true);
 f.Manager.MaximizeToDesktop(f.Hwnd);
 f.Window.Cloak = 2;
 timer = FormsTimer.Running.Single();
@@ -524,7 +666,7 @@ f.Now += 1001;
 f.Manager.RetryPendingCleanup(f.Now);
 Check(f.Tracker.Count == 0, "Cleanup resumes after the animation without a location event");
 
-f = new Fixture(tracked: false);
+f = new Fixture(tracked: false, animateMaximize: true);
 f.Manager.MaximizeToDesktop(f.Hwnd);
 timer = FormsTimer.Running.Single();
 f.Window.Cloak = 2;
@@ -540,7 +682,7 @@ f.Now += 250;
 timer.Fire();
 Check(NativeMethods.ShowCalls == 1 && !f.Manager.HasPendingCleanup, "Late activation completes the intended maximize");
 
-f = new Fixture(tracked: false);
+f = new Fixture(tracked: false, animateMaximize: true);
 f.Vds.DuringSwitch = () => NativeMethods.Foreground = 2222;
 f.Manager.MaximizeToDesktop(f.Hwnd);
 NativeMethods.Foreground = 2222;
@@ -594,9 +736,10 @@ internal sealed class Fixture
     public readonly AppSettings Settings = new();
     public long Now;
     public NativeMethods.Window Window => NativeMethods.Windows[Hwnd];
-    public Fixture(bool tracked = true)
+    public Fixture(bool tracked = true, bool animateMaximize = false)
     {
         NativeMethods.Reset(); TrackerPersistence.Delete();
+        Settings.AnimateWindowMaximization = animateMaximize;
         Vds.Desktops.UnionWith(new[] { Original, Other });
         Vds.Current = tracked ? Temp : Original;
         NativeMethods.Windows[Hwnd] = new NativeMethods.Window { Desktop = Vds.Current };

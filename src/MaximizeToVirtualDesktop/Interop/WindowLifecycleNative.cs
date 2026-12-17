@@ -71,6 +71,7 @@ internal static partial class NativeMethods
     internal const uint EVENT_OBJECT_SHOW = 0x8002;
     internal const uint EVENT_OBJECT_HIDE = 0x8003;
     private const uint DWMWA_CLOAKED = 14;
+    private const uint DWMWA_TRANSITIONS_FORCEDISABLED = 3;
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -83,4 +84,18 @@ internal static partial class NativeMethods
     internal static bool TryGetCloakFlags(IntPtr hwnd, out uint flags)
         => DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out flags, sizeof(uint)) >= 0;
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, uint attribute,
+        ref int value, uint size);
+
+    // Reading this attribute isn't guaranteed. Never override a policy we can't restore.
+    internal static bool? GetTransitionsDisabled(IntPtr hwnd)
+        => DwmGetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, out uint value, sizeof(uint)) >= 0
+            ? value != 0 : null;
+
+    internal static bool SetTransitionsDisabled(IntPtr hwnd, bool disabled)
+    {
+        int value = disabled ? 1 : 0;
+        return DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref value, sizeof(int)) >= 0;
+    }
 }
