@@ -80,7 +80,7 @@ void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool i
     NativeMethods.Foreground = a.Hwnd;
     var ui = new Control();
     var manager = new FullScreenManager();
-    var tracker = new FullScreenTracker();
+    var tracker = new FullScreenTracker(() => manager.SetLifecycleChecks(true));
     using var monitor = new WindowMonitor(manager, tracker, ui, new AppSettings());
     monitor.Start();
     body(ui, manager, tracker);
@@ -246,16 +246,29 @@ Scenario((ui, manager, tracker) =>
 Scenario((ui, manager, tracker) =>
 {
     Timer.FireAll();
-    Check(Timer.LastInterval == 1000, "Idle monitor backs off to the lifecycle cadence");
+    Check(!Timer.Running, "The monitor does not poll before the first window or event");
     NativeMethods.Windows[a.Hwnd] = Max(a);
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
-    Check(Timer.LastInterval == 100, "New work restores the fast cadence");
+    Check(Timer.Running && Timer.LastInterval == 100, "New work restores the fast cadence");
+    Timer.FireAll(); // Simulate a nested message loop before the posted callback runs.
+    Check(!Timer.Running, "An early timer tick can go idle before delivery");
     ui.Drain(); Timer.FireAll();
-    Check(Timer.LastInterval == 100 && manager.Maximized.Count == 0,
+    Check(Timer.Running && Timer.LastInterval == 100 && manager.Maximized.Count == 0,
         "A not-yet-due admission keeps the fast cadence");
     Ready(ui, a);
-    Check(manager.Maximized.Count == 1 && Timer.LastInterval == 1000,
-        "Completed work returns to the idle cadence");
+    Check(manager.Maximized.Count == 1 && !Timer.Running,
+        "Completed work with no tracked window stops the timer");
+});
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    Timer.FireAll();
+    Check(Timer.Running && Timer.LastInterval == 1000 && manager.CleanupScans == 1,
+        "Hotkey tracking restarts lifecycle scans without a WinEvent");
+    tracker.Entries.Clear();
+    manager.SetLifecycleChecks(false);
+    Check(!Timer.Running, "Releasing the last window stops lifecycle scans immediately");
 });
 Scenario((ui, manager, tracker) =>
 {
