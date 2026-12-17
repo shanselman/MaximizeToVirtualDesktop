@@ -38,6 +38,8 @@ namespace System.Windows.Forms
         public void Stop() => _enabled = false;
         public void Dispose() { Stop(); Timers.Remove(this); }
         public static int LastInterval => Timers.Count > 0 ? Timers[^1].Interval : -1;
+        public bool Enabled => _enabled;
+        public static bool Running => Timers[^1].Enabled;
         public static long NextTick => Timers[^1]._dueAt;
         public static void FireAll()
         {
@@ -63,7 +65,21 @@ namespace MaximizeToVirtualDesktop
     { public IntPtr Hwnd => Identity.Hwnd; }
     internal sealed class FullScreenTracker
     {
-        public readonly Dictionary<IntPtr, TrackingEntry> Entries = new();
+        public sealed class EntryStore(Action? started) : Dictionary<IntPtr, TrackingEntry>
+        {
+            public new TrackingEntry this[IntPtr hwnd]
+            {
+                get => base[hwnd];
+                set
+                {
+                    bool first = Count == 0;
+                    base[hwnd] = value;
+                    if (first) started?.Invoke();
+                }
+            }
+        }
+        public readonly EntryStore Entries;
+        public FullScreenTracker(Action? started = null) => Entries = new(started);
         public int Count => Entries.Count;
         public TrackingEntry? Get(IntPtr hwnd) => Entries.GetValueOrDefault(hwnd);
         public bool IsTracked(IntPtr hwnd) => Entries.ContainsKey(hwnd);
@@ -75,7 +91,23 @@ namespace MaximizeToVirtualDesktop
         public NormalMaximizeIntent NormalClicks { get; } = new();
         public readonly List<IntPtr> Maximized = new(), Restored = new(), Destroyed = new();
         public readonly List<IntPtr> Hidden = new();
-        public TrackingEntry? PendingHiddenCleanup { get; set; }
+        public event Action<bool>? LifecycleChecksChanged;
+        public bool NeedsLifecycleChecks { get; private set; }
+        public void SetLifecycleChecks(bool needed)
+        {
+            NeedsLifecycleChecks = needed;
+            LifecycleChecksChanged?.Invoke(needed);
+        }
+        private TrackingEntry? _pendingHiddenCleanup;
+        public TrackingEntry? PendingHiddenCleanup
+        {
+            get => _pendingHiddenCleanup;
+            set
+            {
+                _pendingHiddenCleanup = value;
+                if (value != null && !NeedsLifecycleChecks) SetLifecycleChecks(true);
+            }
+        }
         public bool HasPendingCleanup => PendingHiddenCleanup != null;
         public TrackingEntry? PendingMaximize { get; set; }
         public bool IsMaximizePending(TrackingEntry entry) => ReferenceEquals(entry, PendingMaximize);

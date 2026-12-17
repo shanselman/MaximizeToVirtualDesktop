@@ -94,6 +94,22 @@ f.Manager.CleanupStaleEntries();
 Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2 && NativeMethods.PlacementWrites == 1,
     "An explicit toggle still retries while the tracked window is maximized");
 
+f = new Fixture(tracked: false);
+var lifecycle = new List<bool>();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+f.Manager.Toggle(f.Hwnd);
+Check(lifecycle.SequenceEqual([true]), "First hotkey toggle starts lifecycle checks");
+f.Vds.RemoveSucceeds = false;
+f.Manager.RestoreAll();
+Check(lifecycle.SequenceEqual([true]), "Failed removal keeps lifecycle checks running");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(lifecycle.SequenceEqual([true, false]), "Last successful retry stops both periodic checks");
+f.Manager.Toggle(f.Hwnd);
+f.Manager.ResetAfterExplorerRestart();
+Check(lifecycle.SequenceEqual([true, false, true, false]), "Explorer reset stops lifecycle checks");
+
 f = new Fixture();
 f.Vds.RemoveSucceeds = false;
 f.Manager.Restore(f.Hwnd);
