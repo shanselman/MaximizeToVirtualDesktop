@@ -142,8 +142,12 @@ namespace MaximizeToVirtualDesktop.Interop
         internal static bool IsTopLevelWindow(IntPtr hwnd) => Windows.ContainsKey(hwnd);
         internal static bool IsForegroundRoot(IntPtr hwnd) => hwnd != IntPtr.Zero && Foreground == hwnd;
         internal static bool IsMoveSizeActive(WindowIdentity window) => Moving;
+        internal static int ShiftReads;
         internal static short GetAsyncKeyState(int key)
-            => (short)((key == VK_LBUTTON ? LeftDown : ShiftDown) ? short.MinValue : 0);
+        {
+            if (key == VK_SHIFT) ShiftReads++;
+            return (short)((key == VK_LBUTTON ? LeftDown : ShiftDown) ? short.MinValue : 0);
+        }
         internal static bool GetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement)
         {
             if (!Windows.TryGetValue(hwnd, out var value)) return false;
