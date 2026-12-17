@@ -32,9 +32,9 @@ dotnet run --project tests/MaximizeToVirtualDesktop.NativeTests -c Release
 | Suite | Scope | Not covered |
 |---|---|---|
 | PolicyTests | Native maximize intent, wrapping timestamps, hidden-window debounce, fallback policy | Win32/COM |
-| CleanupTests | Production manager and tracker, delayed maximize, cancellation, retries, reentrancy and batched persistence | Real Shell deletion, migration, timers, file I/O and COM references |
+| CleanupTests | Production settings JSON, manager and tracker, animation combinations, rollback, cancellation, retries, reentrancy and batched persistence | Real Shell deletion, migration, timers, file I/O and COM references |
 | AdmissionTests | Production monitor and admission policy, fake event bursts, queued clicks and lifecycle deadlines | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
-| NativeTests | Real owned popup and child HWNDs, idle hidden cmd console when the host exposes one | Foreground input, Shell COM, actual clicks |
+| NativeTests | Real owned popup and child HWNDs, per-window DWM transitions when readable, idle hidden cmd console when the host exposes one | Foreground input, Shell COM, actual clicks |
 
 A fake with a `cloaked` flag does not prove that the real DWM adapter works.
 Likewise, fake Shell migration is a model to review, not evidence of actual
@@ -86,12 +86,26 @@ really quit, hide for 200 ms/3 seconds, or minimize. It logs its own HWND,
 PID/TID, visible/iconic/cloak state to a temp file. It never creates or deletes
 desktops itself. The three-second hide may intentionally exercise cleanup.
 
-With Windows animations enabled, confirm the desktop slides on maximize and
-restore by default. Uncheck **Settings → Behavior → Animate desktop switches**,
-click OK and verify both directions are instant. Restart to check persistence.
-Reset Defaults should restore the slide. A UI timer defers the maximize only
-for windows that still need it. A slow slide gets up to one extra second for
-the window to become visible and active.
+## Animation checks
+
+With Windows animations enabled, use **Settings → Behavior** to test a normal
+window with both the hotkey and Shift+click. Toggle back after each test and
+check the original desktop and window bounds. Record any flash or second zoom.
+
+| Animate desktop switches | Animate window maximization | Expected behavior |
+|---|---|---|
+| On | Off (default) | Slide in with the window already maximized, slide back on restore |
+| Off | Off | No slide or deliberate wait for a zoom |
+| On | On | Slide first, then show the normal Windows maximize effect |
+| Off | On | Switch directly and maximize as soon as the target is ready |
+
+Restart to check persistence. Load settings saved before this option existed
+and check that the old slide preference survives. Reset Defaults should turn
+the slide on and window maximization animation off. After restoring, verify
+that an ordinary maximize still uses the application's original effects.
+If Windows cannot prepare the window while hidden or safely suppress its
+transition, record the app and OS build where an effect remains visible.
+
 Shell calls remain synchronous, and a trigger click can still wait on a
 cross-process hit test. Compare input responsiveness on the same machine and
 Windows build, including a slow or unresponsive target application. Keep the
