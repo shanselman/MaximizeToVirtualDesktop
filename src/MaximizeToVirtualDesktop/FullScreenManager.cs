@@ -52,6 +52,9 @@ internal sealed class FullScreenManager
         });
     }
 
+    internal bool NeedsLifecycleChecks => _tracker.Count != 0 || HasPendingCleanup;
+    internal event Action<bool>? LifecycleChecksChanged;
+
     private void RunOperation(Action action)
     {
         // COM can pump messages on the STA. Do not mutate desktop state reentrantly.
@@ -61,9 +64,16 @@ internal sealed class FullScreenManager
             Trace.WriteLine("FullScreenManager: Ignoring reentrant desktop operation.");
             return;
         }
+        bool neededBefore = NeedsLifecycleChecks;
         _operationInProgress = true;
         try { action(); }
-        finally { _operationInProgress = false; }
+        finally
+        {
+            _operationInProgress = false;
+            // Notify once after the whole operation, including rollback and batched restores.
+            bool needed = NeedsLifecycleChecks;
+            if (needed != neededBefore) LifecycleChecksChanged?.Invoke(needed);
+        }
     }
 
     /// <summary>
@@ -290,10 +300,13 @@ internal sealed class FullScreenManager
 
     internal void ResetAfterExplorerRestart()
     {
+        bool neededBefore = NeedsLifecycleChecks;
         foreach (var pending in _pendingMaximizes.Values) pending.Timer.Dispose();
         _pendingMaximizes.Clear();
         _pendingCleanup.Clear();
         _tracker.ClearAll();
+        // A Shell call can pump this reset mid-toggle. RunOperation reports the final state.
+        if (neededBefore && !_operationInProgress) LifecycleChecksChanged?.Invoke(false);
     }
 
     /// <summary>
