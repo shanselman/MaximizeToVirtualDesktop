@@ -84,6 +84,7 @@ namespace MaximizeToVirtualDesktop
             if (IsMaximizePending(entry)) PendingMaximize = null;
         }
         public int CleanupScans { get; private set; }
+        public int HiddenChecks { get; private set; }
         public void MaximizeToDesktop(IntPtr hwnd) => Maximized.Add(hwnd);
         public void RestoreObserved(TrackingEntry entry) => Restored.Add(entry.Hwnd);
         public void HandleWindowDestroyed(IntPtr hwnd) => Destroyed.Add(hwnd);
@@ -92,7 +93,10 @@ namespace MaximizeToVirtualDesktop
             if (ReferenceEquals(PendingHiddenCleanup, entry)) PendingHiddenCleanup = null;
         }
         public bool IsHiddenCandidate(TrackingEntry entry, ref Guid? currentDuringScan)
-            => NativeMethods.MatchesWindow(entry.Identity) && !NativeMethods.IsWindowVisible(entry.Hwnd);
+        {
+            HiddenChecks++;
+            return NativeMethods.MatchesWindow(entry.Identity) && !NativeMethods.IsWindowVisible(entry.Hwnd);
+        }
         public void HandleWindowHidden(IntPtr hwnd) => Hidden.Add(hwnd);
         public void RetryPendingCleanup(long scanStart)
         {
