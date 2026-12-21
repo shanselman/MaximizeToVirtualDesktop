@@ -305,7 +305,8 @@ internal sealed class FullScreenManager
         _pendingMaximizes.Clear();
         _pendingCleanup.Clear();
         _tracker.ClearAll();
-        if (neededBefore) LifecycleChecksChanged?.Invoke(false);
+        // A Shell call can pump this reset mid-toggle. RunOperation reports the final state.
+        if (neededBefore && !_operationInProgress) LifecycleChecksChanged?.Invoke(false);
     }
 
     /// <summary>

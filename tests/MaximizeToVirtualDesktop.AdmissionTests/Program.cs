@@ -85,6 +85,21 @@ void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool i
     monitor.Start();
     body(ui, manager, tracker);
 }
+int AdvanceMonitor(int milliseconds)
+{
+    long end = TestEnvironment.TickCount64 + milliseconds;
+    int ticks = 0;
+    while (Timer.Running && Timer.NextTick <= end)
+    {
+        if (Timer.NextTick <= TestEnvironment.TickCount64)
+            throw new InvalidOperationException("Monitor timer did not advance");
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        ticks++;
+    }
+    TestEnvironment.TickCount64 = end;
+    return ticks;
+}
 void Ready(Control ui, WindowIdentity window)
 {
     NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_MOVESIZEEND, window.Hwnd);
@@ -261,14 +276,17 @@ Scenario((ui, manager, tracker) =>
 });
 Scenario((ui, manager, tracker) =>
 {
+    Check(AdvanceMonitor(3_600_000) == 0, "No monitor ticks in an idle hour");
     NativeMethods.Windows[b.Hwnd] = Max(b);
     tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
-    Timer.FireAll();
-    Check(Timer.Running && Timer.LastInterval == 1000 && manager.CleanupScans == 1,
+    Check(AdvanceMonitor(100) == 1 && Timer.LastInterval == 1000 && manager.CleanupScans == 1,
         "Hotkey tracking restarts lifecycle scans without a WinEvent");
+    Check(AdvanceMonitor(60_000) == 60 && manager.CleanupScans == 61,
+        "Tracking keeps one lifecycle scan per second after the first tick");
     tracker.Entries.Clear();
     manager.SetLifecycleChecks(false);
     Check(!Timer.Running, "Releasing the last window stops lifecycle scans immediately");
+    Check(AdvanceMonitor(3_600_000) == 0, "No monitor ticks in the hour after release");
 });
 Scenario((ui, manager, tracker) =>
 {
