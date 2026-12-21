@@ -92,6 +92,12 @@ click OK and verify both directions are instant. Restart to check persistence.
 Reset Defaults should restore the slide. A UI timer defers the maximize only
 for windows that still need it. A slow slide gets up to one extra second for
 the window to become visible and active.
+
+CleanupTests uses a fake clock and Shell to check removal retries at 1, 2, 4,
+8, 16 and then 30 seconds. An explicit restore retries immediately and resets
+the delay without repeating a successful return switch. Restore All also
+preserves rollback ownership until removal succeeds.
+
 Shell calls remain synchronous, and a trigger click can still wait on a
 cross-process hit test. Compare input responsiveness on the same machine and
 Windows build, including a slow or unresponsive target application. Keep the

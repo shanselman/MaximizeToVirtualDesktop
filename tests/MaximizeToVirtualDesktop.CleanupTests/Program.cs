@@ -57,6 +57,32 @@ f.Manager.RetryPendingCleanup(f.Now);
 Check(f.Tracker.Count == 0 && f.Vds.SwitchCalls == 1,
     "An explicit retry resets backoff without replaying the return slide");
 
+foreach (bool observed in new[] { false, true })
+{
+    f = new Fixture();
+    f.Vds.RemoveSucceeds = false;
+    if (observed)
+    {
+        f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+        f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+    }
+    else f.Manager.Restore(f.Hwnd);
+    Check(f.Vds.SwitchCalls == 1 && f.Vds.Current == f.Original && f.Manager.HasPendingCleanup,
+        "The return slide succeeded but removal is still pending");
+
+    // The Shell can report the temporary desktop again before removal succeeds.
+    f.Vds.Current = f.Temp;
+    f.Manager.Toggle(f.Hwnd);
+    Check(f.Vds.RemoveCalls == 2 && f.Vds.SwitchCalls == 1,
+        $"Explicit retry must not replay a completed slide (observed={observed})");
+    f.Vds.RemoveSucceeds = true;
+    f.Now += 1000;
+    f.Manager.RetryPendingCleanup(f.Now);
+    Check(f.Vds.RemoveCalls == 3 && f.Vds.SwitchCalls == 1 && f.Window.Desktop == f.Original
+        && !f.Manager.HasPendingCleanup && f.Tracker.Count == 0 && TrackerPersistence.Saved.Count == 0,
+        "Scheduled recovery removes the desktop without another switch");
+}
+
 f = new Fixture();
 f.Vds.RemoveSucceeds = false;
 f.Manager.Restore(f.Hwnd);
@@ -81,6 +107,28 @@ f.Manager.RestoreAll();
 Check(f.Vds.RemoveCalls == 2 && f.Tracker.Count == 0
     && NativeMethods.PlacementWrites == 0 && NativeMethods.ForegroundWrites == 0,
     "Restore All retries pending rollback immediately without taking over the window");
+
+f = new Fixture(tracked: false);
+f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Vds.SwitchSucceeds = false;
+f.Vds.RemoveSucceeds = false;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+f.Manager.RestoreAll();
+Check(f.Vds.RemoveCalls == 3 && f.Manager.HasPendingCleanup
+    && TrackerPersistence.Saved.Single().TempDesktopId == f.Tracker.Get(f.Hwnd)!.TempDesktopId,
+    "Failed Restore All retries rollback immediately and retains ownership");
+f.Vds.RemoveSucceeds = true;
+f.Now += 999;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 3, "Rollback waits for the full reset delay");
+f.Now++;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 4 && f.Vds.SwitchCalls == 1 && f.Window.Desktop == f.Original
+    && f.Tracker.Count == 0 && !f.Manager.HasPendingCleanup && TrackerPersistence.Saved.Count == 0
+    && NativeMethods.PlacementWrites == 0 && NativeMethods.ForegroundWrites == 0,
+    "Rollback recovers after one second without taking over the window");
 
 f = new Fixture();
 f.Window.Visible = false;

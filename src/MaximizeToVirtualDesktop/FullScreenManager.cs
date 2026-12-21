@@ -369,7 +369,10 @@ internal sealed class FullScreenManager
             return;
         if (request?.Reason != reason)
         {
-            request = new CleanupRequest(entry, reason);
+            request = new CleanupRequest(entry, reason)
+            {
+                SwitchedBack = reason == CleanupReason.Restore && request?.SwitchedBack == true
+            };
             _pendingCleanup[hwnd] = request;
         }
         if (request.RetryAt <= _tickCount()) TryCompleteCleanup(request);
@@ -438,6 +441,7 @@ internal sealed class FullScreenManager
         if (!CanRemove(request, afterLookup: false)) return;
         bool SwitchBack(IVirtualDesktop fallback)
         {
+            if (request.SwitchedBack) return true;
             if (!_vds.SwitchToDesktop(fallback, _settings.AnimateDesktopSwitches)) return false;
             request.SwitchedBack = true;
             return true;
