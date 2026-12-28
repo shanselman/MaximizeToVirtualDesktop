@@ -9,7 +9,7 @@ namespace MaximizeToVirtualDesktop;
 /// Orchestrates the "maximize to virtual desktop" and "restore from virtual desktop" flows.
 /// Every mutating step has rollback if the next step fails.
 /// </summary>
-internal sealed class FullScreenManager
+internal sealed partial class FullScreenManager
 {
     private readonly VirtualDesktopService _vds;
     private readonly FullScreenTracker _tracker;
@@ -24,7 +24,7 @@ internal sealed class FullScreenManager
         public long RetryAt { get; set; }
         public bool SwitchedBack { get; set; }
     }
-    private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
+    private readonly Dictionary<Guid, CleanupRequest> _pendingCleanup = new();
     internal bool HasPendingCleanup => _pendingCleanup.Count != 0;
     private readonly Dictionary<IntPtr, (TrackingEntry Entry, System.Windows.Forms.Timer Timer)> _pendingMaximizes = new();
 
@@ -40,7 +40,7 @@ internal sealed class FullScreenManager
     /// <summary>
     /// Toggle: if window is tracked, restore it. Otherwise, maximize it to a new desktop.
     /// </summary>
-    public void Toggle(IntPtr hwnd)
+    public void Toggle(IntPtr hwnd, bool preferLayout = false)
     {
         RunOperation(() =>
         {
@@ -48,7 +48,9 @@ internal sealed class FullScreenManager
             if (NativeMethods.IsMoveSizeActive(NativeMethods.ReadWindowIdentity(hwnd))) return;
             NormalClicks.Forget(hwnd);
             if (_tracker.IsTracked(hwnd)) RestoreCore(hwnd);
-            else MaximizeToDesktopCore(hwnd);
+            else if (!preferLayout || _settings.SnapLayoutMode == SnapLayoutMode.Off
+                || !TryMoveSnapLayout(NativeMethods.ReadWindowIdentity(hwnd), automatic: false))
+                MaximizeToDesktopCore(hwnd);
         });
     }
 
@@ -230,7 +232,7 @@ internal sealed class FullScreenManager
                 // Focus changes and timer expiry need not produce another location event.
                 // Let the next lifecycle scan recheck placement without overriding another request.
                 if (result != MaximizeResult.Done && ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
-                    _pendingCleanup.TryAdd(entry.Hwnd, new CleanupRequest(entry, CleanupReason.ObservedRestore));
+                    _pendingCleanup.TryAdd(entry.TempDesktopId, new CleanupRequest(entry, CleanupReason.ObservedRestore));
             });
         };
         timer.Start();
@@ -308,7 +310,7 @@ internal sealed class FullScreenManager
     // from Toggle or Restore All must survive that change.
     internal void RestoreObserved(TrackingEntry entry)
     {
-        if (ReferenceEquals(_tracker.Get(entry.Hwnd), entry) && !IsMaximizePending(entry))
+        if (!entry.IsSnapLayout && ReferenceEquals(_tracker.Get(entry.Hwnd), entry) && !IsMaximizePending(entry))
             RunOperation(() => RequestCleanup(entry.Hwnd, CleanupReason.ObservedRestore));
     }
 
@@ -341,9 +343,9 @@ internal sealed class FullScreenManager
 
     internal void CancelHiddenCleanup(TrackingEntry entry)
     {
-        if (_pendingCleanup.TryGetValue(entry.Hwnd, out var pending)
+        if (_pendingCleanup.TryGetValue(entry.TempDesktopId, out var pending)
             && pending.Reason == CleanupReason.Hidden && ReferenceEquals(pending.Entry, entry))
-            _pendingCleanup.Remove(entry.Hwnd);
+            _pendingCleanup.Remove(entry.TempDesktopId);
     }
 
     private void RequestCleanup(IntPtr hwnd, CleanupReason reason)
@@ -351,16 +353,18 @@ internal sealed class FullScreenManager
         var entry = _tracker.Get(hwnd);
         if (entry == null) return;
         if (reason == CleanupReason.Restore) CancelMaximize(entry);
-        var request = _pendingCleanup.GetValueOrDefault(hwnd);
+        var request = _pendingCleanup.GetValueOrDefault(entry.TempDesktopId);
+        if (request != null && !ReferenceEquals(_tracker.Get(request.Entry.Hwnd), request.Entry))
+            request = null;
         // Visibility observations must not replace a durable user or rollback request.
-        if (request != null && ReferenceEquals(request.Entry, entry)
-            && (request.Reason == CleanupReason.Rollback ||
+        if (request != null && (request.Reason == CleanupReason.Rollback ||
+                (request.Reason == CleanupReason.Destroyed && reason == CleanupReason.Hidden) ||
                 (request.Reason == CleanupReason.Restore && reason is CleanupReason.ObservedRestore or CleanupReason.Hidden)))
             return;
-        if (request == null || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
+        if (request == null || request.Reason != reason)
         {
             request = new CleanupRequest(entry, reason);
-            _pendingCleanup[hwnd] = request;
+            _pendingCleanup[entry.TempDesktopId] = request;
         }
         if (request.RetryAt <= _tickCount()) TryCompleteCleanup(request);
     }
@@ -377,7 +381,7 @@ internal sealed class FullScreenManager
     {
         var entry = request.Entry;
         if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry)
-            || !ReferenceEquals(_pendingCleanup.GetValueOrDefault(entry.Hwnd), request)) return false;
+            || !ReferenceEquals(_pendingCleanup.GetValueOrDefault(entry.TempDesktopId), request)) return false;
         if (!afterLookup && request.Reason != CleanupReason.ObservedRestore) return true;
         bool alive = NativeMethods.MatchesWindow(entry.Identity);
         if (afterLookup && InputActive(entry, alive)) return false;
@@ -385,7 +389,7 @@ internal sealed class FullScreenManager
         if (request.Reason == CleanupReason.Hidden && (NativeMethods.IsWindowVisible(entry.Hwnd)
             || !NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint cloak) || cloak != 0))
         {
-            _pendingCleanup.Remove(entry.Hwnd);
+            _pendingCleanup.Remove(entry.TempDesktopId);
             return false;
         }
         if (request.Reason == CleanupReason.ObservedRestore)
@@ -394,7 +398,7 @@ internal sealed class FullScreenManager
             if (!NativeMethods.GetWindowPlacement(entry.Hwnd, ref current)) return false;
             if (current.showCmd == NativeMethods.SW_MAXIMIZE || !NativeMethods.IsWindowVisible(entry.Hwnd))
             {
-                _pendingCleanup.Remove(entry.Hwnd);
+                _pendingCleanup.Remove(entry.TempDesktopId);
                 return false;
             }
             if (!NativeMethods.TryGetCloakFlags(entry.Hwnd, out uint flags)
@@ -409,7 +413,7 @@ internal sealed class FullScreenManager
         var entry = request.Entry;
         if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry))
         {
-            _pendingCleanup.Remove(entry.Hwnd);
+            _pendingCleanup.Remove(entry.TempDesktopId);
             return;
         }
         request.RetryAt = _tickCount() + 1000;
@@ -420,7 +424,7 @@ internal sealed class FullScreenManager
         if (request.Reason == CleanupReason.Hidden && alive && !IsHiddenCandidate(entry, ref freshDesktop))
         {
             // A show or cloak change cancels the old hide decision.
-            _pendingCleanup.Remove(entry.Hwnd);
+            _pendingCleanup.Remove(entry.TempDesktopId);
             return;
         }
 
@@ -443,8 +447,9 @@ internal sealed class FullScreenManager
 
         // Commit only after removal succeeded (or a successful enumeration found
         // it already absent). Explorer restart may have invalidated this entry.
-        _pendingCleanup.Remove(entry.Hwnd);
+        _pendingCleanup.Remove(entry.TempDesktopId);
         if (!_tracker.TryUntrack(entry)) return;
+        if (entry.IsSnapLayout) _suppressAutoLayoutUntil = _tickCount() + 1500;
         CancelMaximize(entry);
         try { Marshal.ReleaseComObject(entry.TempDesktop); }
         catch (Exception ex) { Trace.WriteLine($"FullScreenManager: Release failed: {ex}"); }
@@ -455,7 +460,7 @@ internal sealed class FullScreenManager
 
         // A drag-to-restore already has the user's new rectangle. Do not overwrite it.
         var placement = NativeMethods.WINDOWPLACEMENT.Default;
-        if (request.Reason == CleanupReason.Restore
+        if (!entry.IsSnapLayout && request.Reason == CleanupReason.Restore
             && NativeMethods.GetWindowPlacement(entry.Hwnd, ref placement)
             && placement.showCmd == NativeMethods.SW_MAXIMIZE)
         {
@@ -484,7 +489,7 @@ internal sealed class FullScreenManager
         var entries = _tracker.GetAll();
         Trace.WriteLine($"FullScreenManager: Restoring {entries.Count} tracked window(s) on exit.");
 
-        foreach (var entry in entries)
+        foreach (var entry in entries.DistinctBy(e => e.TempDesktopId))
         {
             try
             {

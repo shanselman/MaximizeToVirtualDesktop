@@ -15,7 +15,7 @@ On Windows with the .NET 10 SDK, from the repository root:
 .\tools\Test-On-Windows.ps1
 ```
 
-The script builds the application and manual probe, then runs all three
+The script builds the application and manual probe, then runs all four
 managed suites and the native checks. It writes a transcript to a unique file in the user's temp
 directory. It does not launch MVD/the probe, manipulate virtual desktops,
 or restart Explorer.
@@ -26,6 +26,7 @@ Individual suites can also be run from the repository root:
 dotnet run --project tests/MaximizeToVirtualDesktop.PolicyTests -c Release
 dotnet run --project tests/MaximizeToVirtualDesktop.CleanupTests -c Release
 dotnet run --project tests/MaximizeToVirtualDesktop.AdmissionTests -c Release
+dotnet run --project tests/MaximizeToVirtualDesktop.SnapTests -c Release
 dotnet run --project tests/MaximizeToVirtualDesktop.NativeTests -c Release
 ```
 
@@ -34,7 +35,8 @@ dotnet run --project tests/MaximizeToVirtualDesktop.NativeTests -c Release
 | PolicyTests | Native maximize intent, wrapping timestamps, hidden-window debounce, fallback policy | Win32/COM |
 | CleanupTests | Production manager and tracker, delayed maximize, cancellation, retries, reentrancy and batched persistence | Real Shell deletion, migration, timers, file I/O and COM references |
 | AdmissionTests | Production monitor and admission policy, fake event bursts, queued clicks and lifecycle deadlines | Native eligibility P/Invokes, real event delivery, Settings prelaunch |
-| NativeTests | Real owned popup and child HWNDs, idle hidden cmd console when the host exposes one | Foreground input, Shell COM, actual clicks |
+| SnapTests | Monitor work area coverage, Z order, partial and obscured layouts, frame tolerance and tile limits | DWM, Shell COM |
+| NativeTests | DWM frame bounds, hidden window exclusion, real owned popup and child HWNDs, idle hidden cmd console when the host exposes one | Foreground input, Shell COM, actual clicks |
 
 A fake with a `cloaked` flag does not prove that the real DWM adapter works.
 Likewise, fake Shell migration is a model to review, not evidence of actual
@@ -48,6 +50,13 @@ application version, repetitions, and observed result.
 
 | Scenario | Expected outcome to verify |
 |---|---|
+| Old settings file or Reset Defaults | Snap layouts are off. Existing maximize and pin shortcuts still work. |
+| Hotkey mode, two windows placed with Win+Z | Finishing the layout alone does nothing. Use the maximize hotkey on either tile. Both move to one desktop and keep their positions. Toggle either to return once. |
+| Automatic mode, hover over maximize, choose an uneven layout and fill it with Snap Assist | No switch until the last slot is filled and the delay has elapsed. Check that restore does not trigger a new move. |
+| Edge drag, Win+arrows or a 2×2 grid on a second monitor with a different DPI | Only windows on that monitor move. Moving a divider or minimizing a member on the new desktop keeps the group together. |
+| Manually tile windows, then try again with manual layouts disabled | Hand-positioned windows qualify only when enabled. Native snaps work in both modes. |
+| Set the limit to two, leave a gap, cover a tile, or pin a member | No automatic move of a three-window layout or a partial, obscured or pinned layout. |
+| Close a non-focused member, hide it to tray, or use Restore All | The remaining windows return and only the shared temporary desktop is removed. |
 | Native Shift+maximize in inverted mode, then release Shift | No extra virtual desktop |
 | Click maximize on an owned popup and toggle a classic Command Prompt | The popup, not its owner, is targeted. An idle console does not block the toggle or cleanup |
 | Maximize, drag-to-restore, drag, maximize again repeatedly | Input remains responsive; no deletion during move/size |

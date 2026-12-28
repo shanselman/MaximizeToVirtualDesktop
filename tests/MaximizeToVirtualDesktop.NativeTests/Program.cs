@@ -2,7 +2,24 @@ using System.Diagnostics;
 using MaximizeToVirtualDesktop;
 using MaximizeToVirtualDesktop.Interop;
 
-using var owner = new Form();
+Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+using var owner = new Form { FormBorderStyle = FormBorderStyle.None };
+if (NativeMethods.TryGetSnapBounds(0, out _) || !NativeMethods.TryGetSnapBounds(owner.Handle, out var frame)
+    || frame != owner.Bounds)
+    throw new InvalidOperationException("Unexpected physical frame for a borderless window.");
+if (NativeMethods.IsWindowArranged(owner.Handle) || NativeMethods.FindSnapLayout(owner.Handle, 6).Length != 0)
+    throw new InvalidOperationException("A new hidden window qualified for a snap layout.");
+Console.WriteLine("PASS: native DWM bounds match the borderless frame and a hidden anchor is rejected.");
+
+var taskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
+if (taskbar != 0)
+{
+    if (NativeMethods.ClassifySnapFrame(taskbar, frame, true) != null ||
+        NativeMethods.ClassifySnapFrame(owner.Handle, frame, true) is not { Hwnd: 0 })
+        throw new InvalidOperationException("Exclude the taskbar but retain other occluders.");
+    Console.WriteLine("PASS: an overlapping taskbar is ignored while a non-tile window blocks the layout.");
+}
+
 var popup = new NativeWindow();
 var child = new NativeWindow();
 try

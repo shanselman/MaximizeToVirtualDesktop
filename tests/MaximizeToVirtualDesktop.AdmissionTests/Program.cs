@@ -72,7 +72,8 @@ p.Seed(Normal(a)); p.ObserveLocation(Max(a), true, 11000, 11000);
 Check(!p.TryTake(Max(a), false, false, 11200, out _), "New explicit/native intent cancels pending auto request");
 
 // Production WindowMonitor integration through fake WinEvents and UI queue.
-void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool initialMaximized = false)
+void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool initialMaximized = false,
+    AppSettings? settings = null)
 {
     TestEnvironment.TickCount64 = 10_000;
     NativeMethods.Reset();
@@ -81,7 +82,7 @@ void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool i
     var ui = new Control();
     var manager = new FullScreenManager();
     var tracker = new FullScreenTracker();
-    using var monitor = new WindowMonitor(manager, tracker, ui, new AppSettings());
+    using var monitor = new WindowMonitor(manager, tracker, ui, settings ?? new AppSettings());
     monitor.Start();
     body(ui, manager, tracker);
 }
@@ -463,5 +464,84 @@ foreach (var start in new[] { NativeMethods.EVENT_SYSTEM_MOVESIZESTART, NativeMe
         Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }),
             "A final normal placement after manual input reaches the restore path");
     });
+}
+void TickAfter(int ms)
+{
+    TestEnvironment.TickCount64 += ms;
+    Timer.FireAll();
+}
+var autoLayouts = new AppSettings { SnapLayoutMode = SnapLayoutMode.Automatic, SnapDelayMs = 400 };
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_FOREGROUND, a.Hwnd);
+    ui.Drain();
+    TickAfter(500);
+    Check(manager.Layouts.Count == 0, "Activation alone does not move an existing layout");
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 1, "A layout move burst is coalesced");
+    ui.Drain();
+    TickAfter(300);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    ui.Drain();
+    TickAfter(399);
+    Check(manager.Layouts.Count == 0, "Another movement restarts the layout delay");
+    TickAfter(1);
+    TickAfter(1000);
+    Check(manager.Layouts.SequenceEqual([a]) && manager.Maximized.Count == 0,
+        "A settled normal location schedules exactly one layout check without a maximize");
+}, settings: autoLayouts);
+Scenario((ui, manager, tracker) =>
+{
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    NativeMethods.Foreground = b.Hwnd;
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_FOREGROUND, b.Hwnd);
+    ui.Drain();
+    TickAfter(400);
+    Check(manager.Layouts.SequenceEqual([b]), "Snap Assist can arrange a window immediately before activating it");
+}, settings: autoLayouts);
+foreach (var cancel in new[] { "hide", "focus", "reuse", "busy", "stale", "tracked", "maximized", "disabled" })
+{
+    var options = new AppSettings { SnapLayoutMode = SnapLayoutMode.Automatic };
+    Scenario((ui, manager, tracker) =>
+    {
+        manager.IsBusy = cancel == "busy";
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+        manager.IsBusy = false;
+        if (cancel == "stale") TestEnvironment.TickCount64 += 2500;
+        ui.Drain();
+        switch (cancel)
+        {
+            case "hide": NativeMethods.Fire(NativeMethods.EVENT_OBJECT_HIDE, a.Hwnd); break;
+            case "focus": NativeMethods.Foreground = b.Hwnd; break;
+            case "reuse": NativeMethods.Windows[a.Hwnd] = Normal(a with { ProcessId = 999 }); break;
+            case "tracked": tracker.Entries[a.Hwnd] = new(a, Guid.NewGuid()); break;
+            case "maximized": NativeMethods.Windows[a.Hwnd] = Max(a); break;
+            case "disabled": options.SnapLayoutMode = SnapLayoutMode.Off; break;
+        }
+        ui.Drain();
+        TickAfter(800);
+        Check(manager.Layouts.Count == 0, $"No layout after {cancel}");
+    }, settings: options);
+}
+foreach (var mode in Enum.GetValues<SnapLayoutMode>())
+{
+    Scenario((ui, manager, tracker) =>
+    {
+        NativeMethods.Moving = true;
+        Ready(ui, a);
+        TickAfter(600);
+        Check(manager.Layouts.Count == 0, "Drag loop defers a move-end check");
+        NativeMethods.Moving = false;
+        TickAfter(100);
+        Check(manager.Layouts.Count == (mode == SnapLayoutMode.Automatic ? 1 : 0),
+            $"Automatic detection respects mode {mode}");
+        tracker.Entries[a.Hwnd] = new(a, Guid.NewGuid(), IsSnapLayout: true);
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+        ui.Drain();
+        TickAfter(1000);
+        Check(manager.Restored.Count == 0, "A normal placement is expected on a layout desktop");
+    }, settings: new AppSettings { SnapLayoutMode = mode });
 }
 Console.WriteLine($"PASS: {assertions} admission assertions (fake platform; no Windows/COM integration).");

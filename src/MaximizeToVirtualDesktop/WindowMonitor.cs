@@ -34,6 +34,7 @@ internal sealed class WindowMonitor : IDisposable
         public TrackingEntry? Entry { get; init; }
         public AutomaticMaximizeSnapshot Sample { get; init; }
         public bool Trigger { get; init; }
+        public bool CheckLayout { get; init; }
         public uint Time { get; set; }
         public void Deliver() => monitor.Deliver(this);
     }
@@ -42,6 +43,10 @@ internal sealed class WindowMonitor : IDisposable
     private readonly Dictionary<IntPtr, PostedEvent> _queuedBaselines = new();
     private readonly Dictionary<WindowIdentity, PostedEvent> _observations = new();
     private readonly AutomaticMaximizePolicy _automatic = new();
+    private (WindowIdentity Window, long Due)? _pendingLayout;
+    private (WindowIdentity Window, uint Time)? _backgroundSnap;
+    private bool ObserveLayouts => _settings.SnapLayoutMode == SnapLayoutMode.Automatic
+        && _manager.CanObserveSnapLayout;
     private long _nextAdmissionLog;
     private readonly Dictionary<IntPtr, TrackingEntry> _destroyed = new();
 
@@ -97,14 +102,25 @@ internal sealed class WindowMonitor : IDisposable
         if (type == NativeMethods.EVENT_SYSTEM_FOREGROUND)
         {
             // Every activation starts a new epoch, including ineligible windows.
+            var activation = NativeMethods.ReadAutomaticMaximizeSnapshot(NativeMethods.ReadWindowIdentity(hwnd));
+            // Snap Assist may position its last selection just before activation.
+            bool arranged = _backgroundSnap is { } recent && activation.Window == recent.Window
+                && unchecked(eventTime - recent.Time) <= 500 && ObserveLayouts;
+            _backgroundSnap = null;
             Post(new(this, type, hwnd)
             {
-                Sample = NativeMethods.ReadAutomaticMaximizeSnapshot(NativeMethods.ReadWindowIdentity(hwnd)),
+                Sample = activation,
+                Window = activation.Window,
+                Time = eventTime,
+                CheckLayout = arranged && activation.Eligible && !activation.Maximized,
             });
             return;
         }
 
         var entry = _tracker.Get(hwnd);
+        if (_backgroundSnap?.Window.Hwnd == hwnd
+            && (type == NativeMethods.EVENT_OBJECT_DESTROY || IsVisibilityChange(type)))
+            _backgroundSnap = null;
         if (type == NativeMethods.EVENT_OBJECT_DESTROY)
         {
             if (entry == null && !_automatic.IsBaselineWindow(hwnd)
@@ -129,7 +145,12 @@ internal sealed class WindowMonitor : IDisposable
                 if (!baseline && !foregroundVisibility) return;
             }
             else if (!baseline && !_manager.NormalClicks.MayHaveIntent(hwnd)
-                && !NativeMethods.IsForegroundRoot(hwnd)) return;
+                && !NativeMethods.IsForegroundRoot(hwnd))
+            {
+                if (ObserveLayouts && NativeMethods.IsWindowArranged(hwnd) && NativeMethods.IsTopLevelWindow(hwnd))
+                    _backgroundSnap = (NativeMethods.ReadWindowIdentity(hwnd), eventTime);
+                return;
+            }
         }
 
         var window = NativeMethods.ReadWindowIdentity(hwnd);
@@ -178,9 +199,18 @@ internal sealed class WindowMonitor : IDisposable
             trigger = _settings.InvertShiftClick ? !shift : shift;
         }
         var snapshot = sample ? NativeMethods.ReadAutomaticMaximizeSnapshot(window, validatedRoot: true) : default;
+        bool checkLayout = entry == null && ObserveLayouts &&
+            ((location && snapshot.Eligible && !snapshot.Maximized)
+                || (type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND && NativeMethods.IsForegroundRoot(hwnd)));
+        if (checkLayout && location && _lastPosted is { CheckLayout: true } previous
+            && previous.Type == type && previous.Window == window && !_manager.NormalClicks.MayHaveIntent(hwnd))
+        {
+            previous.Time = eventTime;
+            return;
+        }
         // Read every potentially relevant transition. An unchanged eligible
         // normal state has no effect if there is no click or queued invalidation.
-        if (location && snapshot.Eligible && !snapshot.Maximized
+        if (location && !checkLayout && snapshot.Eligible && !snapshot.Maximized
             && !_manager.NormalClicks.MayHaveIntent(hwnd)
             && (_lastPosted == null ? _automatic.IsKnownNormal(window)
                 : _lastPosted.Type == type && _lastPosted.Sample.Eligible
@@ -193,6 +223,7 @@ internal sealed class WindowMonitor : IDisposable
             Entry = entry,
             Sample = snapshot,
             Trigger = trigger,
+            CheckLayout = checkLayout,
         });
     }
 
@@ -209,6 +240,17 @@ internal sealed class WindowMonitor : IDisposable
         if (ReferenceEquals(_lastPosted, e)) _lastPosted = null;
         if (e.Sample.Eligible && ReferenceEquals(_queuedBaselines.GetValueOrDefault(hwnd), e))
             _queuedBaselines.Remove(hwnd);
+
+        if (_pendingLayout is { } pending &&
+            ((e.Type == NativeMethods.EVENT_SYSTEM_FOREGROUND && e.Sample.Window != pending.Window)
+                || (hwnd == pending.Window.Hwnd && e.Type != NativeMethods.EVENT_SYSTEM_FOREGROUND)))
+            _pendingLayout = null;
+        if (e.CheckLayout && ObserveLayouts && !_tracker.IsTracked(hwnd))
+        {
+            long now = Environment.TickCount64;
+            if (unchecked((uint)now - e.Time) <= 2000)
+                _pendingLayout = (e.Window, now + _settings.SnapDelayMs);
+        }
 
         if (e.Type == NativeMethods.EVENT_SYSTEM_FOREGROUND)
         {
@@ -267,7 +309,7 @@ internal sealed class WindowMonitor : IDisposable
             || NativeMethods.IsMoveSizeActive(window);
 
     private bool HasQueuedWork => _observations.Count != 0 || _destroyed.Count != 0
-        || _automatic.Pending != null;
+        || _automatic.Pending != null || _pendingLayout != null;
 
     private void Reconcile()
     {
@@ -317,7 +359,7 @@ internal sealed class WindowMonitor : IDisposable
                 if (!NativeMethods.GetWindowPlacement(window.Hwnd, ref placement)) continue;
                 bool maximized = placement.showCmd == NativeMethods.SW_MAXIMIZE;
                 _manager.NormalClicks.Observe(window, maximized, observed.Time);
-                if (observed.Entry == null || maximized) continue;
+                if (observed.Entry == null || observed.Entry.IsSnapLayout || maximized) continue;
                 if (InputLoopActive(window))
                 {
                     _observations.TryAdd(window, observed);
@@ -345,6 +387,14 @@ internal sealed class WindowMonitor : IDisposable
             }
 
             long scanStart = Environment.TickCount64;
+            if (_pendingLayout is { } layout && scanStart >= layout.Due)
+            {
+                _pendingLayout = null;
+                if (ObserveLayouts && scanStart - layout.Due <= 2000 && foreground == layout.Window
+                    && !_tracker.IsTracked(foreground.Hwnd)
+                    && NativeMethods.ReadAutomaticMaximizeSnapshot(foreground) is { Eligible: true, Maximized: false })
+                    _manager.MoveSnapLayout(foreground);
+            }
             if (scanStart >= _nextLifecycleScan)
             {
                 _nextLifecycleScan = scanStart + IdleIntervalMs;
@@ -401,7 +451,7 @@ internal sealed class WindowMonitor : IDisposable
     private void WakeFor(PostedEvent e)
     {
         if (_timer.Interval <= ActiveIntervalMs) return;
-        if (e.Entry != null || e.Type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
+        if (e.Entry != null || e.CheckLayout || e.Type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
             || e.Type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND || _manager.NormalClicks.HasIntent(e.Hwnd))
             ScheduleTick(active: true);
     }
@@ -436,6 +486,8 @@ internal sealed class WindowMonitor : IDisposable
         _timer.Dispose();
         UnhookAll();
         _observations.Clear();
+        _pendingLayout = null;
+        _backgroundSnap = null;
         _automatic.Reset();
         _lastPosted = null;
         _queuedBaselines.Clear();

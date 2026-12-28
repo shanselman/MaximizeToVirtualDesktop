@@ -4,6 +4,8 @@ using MaximizeToVirtualDesktop.Interop;
 
 namespace MaximizeToVirtualDesktop;
 
+internal enum SnapLayoutMode { Off, Hotkey, Automatic }
+
 /// <summary>
 /// Persists user-configurable settings.
 /// File lives in %LOCALAPPDATA%\MaximizeToVirtualDesktop\settings.json.
@@ -33,6 +35,29 @@ internal sealed class AppSettings
     /// Shift+Click performs a normal maximize instead.
     /// </summary>
     public bool InvertShiftClick { get; set; } = false;
+
+    internal const int MinLayoutWindows = 2, MaxLayoutWindows = 6;
+    internal const int MinSnapDelayMs = 200, MaxSnapDelayMs = 2000;
+
+    public SnapLayoutMode SnapLayoutMode
+    {
+        get;
+        set => field = Enum.IsDefined(value) ? value : SnapLayoutMode.Off;
+    }
+
+    public bool IncludeManualLayouts { get; set; } = true;
+
+    public int SnapMaxWindows
+    {
+        get;
+        set => field = Math.Clamp(value, MinLayoutWindows, MaxLayoutWindows);
+    } = MaxLayoutWindows;
+
+    public int SnapDelayMs
+    {
+        get;
+        set => field = Math.Clamp(value, MinSnapDelayMs, MaxSnapDelayMs);
+    } = 600;
 
     /// <summary>
     /// When true, show on-screen popup notifications when switching windows to/from virtual desktops.

@@ -20,6 +20,24 @@ The app runs in the system tray. Right-click the tray icon for options:
 - **Check for Updates** — checks for new releases on GitHub
 - **Exit** — restores all windows, then exits
 
+### Move a complete layout to its own desktop
+
+Open **Settings → Snap layouts**. Choose how to move a group, then fill one monitor's working area with two to six windows. Hover over a maximize button or press `Win + Z` to choose a layout, use the Windows snap shortcuts, or drag the windows into position. The taskbar can stay visible.
+
+| Move to new desktop | Behavior |
+|---|---|
+| **Off** (default) | Keep the original single-window behavior. |
+| **Maximize hotkey only** | Focus a tile and press the maximize hotkey (default `Ctrl + Alt + Shift + X`). If no complete layout matches, the hotkey maximizes just the focused window. |
+| **Automatically or with the maximize hotkey** | After a move or resize settles, move a complete layout automatically. The same hotkey is also available. |
+
+- Set **Maximum windows** to 2 for pairs only, or up to 6 for larger layouts. Uneven splits and grids work too.
+- **Auto delay (ms)** controls how long to wait after the last change, from 200 to 2,000 ms (default 600).
+- Leave **Include manually tiled windows** checked for custom layouts. Uncheck it to require Windows to report every tile as [arranged](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-iswindowarranged).
+
+MVD checks the visible window frames on the focused monitor. Small seams are allowed. A large gap, a window covering part of a tile, or a missing tile prevents a match. Windows must be movable, resizable, unpinned and on the current desktop. The app moves them together without maximizing them. It does not create or save Windows Snap Groups.
+
+You can resize or minimize windows on the new desktop. Press the hotkey on **any member** or choose **Restore All** to return the group. Closing a member or hiding it to the tray also returns the remaining windows. Switching off layout detection leaves the return controls available. To send a single window from an unmanaged layout, use the configured maximize-button gesture.
+
 ## How It Works
 
 1. **Maximize** — moves the selected window to its own `[MVD]` desktop, switches with the Windows slide animation by default, then maximizes it if needed. Windows and apps pinned to all desktops stay put. Unpin them in Task View first.
@@ -68,6 +86,8 @@ src/MaximizeToVirtualDesktop/
 ├── Program.cs                  Entry point, single-instance Mutex
 ├── TrayApplication.cs          System tray, hotkey, lifecycle owner
 ├── FullScreenManager.cs        Orchestrator with rollback on every step
+├── FullScreenManager.SnapLayouts.cs  Shared desktop creation and group rollback
+├── SnapLayoutMatcher.cs        Visible work area coverage and overlap checks
 ├── FullScreenTracker.cs        Thread-safe hwnd → tracking state map
 ├── VirtualDesktopService.cs    COM wrapper, 4 operations, Explorer restart recovery
 ├── WindowMonitor.cs            SetWinEventHook for close/un-maximize detection
@@ -75,6 +95,7 @@ src/MaximizeToVirtualDesktop/
 ├── TrackerPersistence.cs       JSON crash recovery in %LOCALAPPDATA%
 └── Interop/
     ├── NativeMethods.cs        P/Invoke declarations
+    ├── SnapLayoutNative.cs     DWM frames and eligible top-level windows
     ├── VirtualDesktopCom.cs    Vendored COM interfaces (from MScholtes/VirtualDesktop)
     └── DesktopManagerAdapter.cs Multi-version COM vtable adapter
 ```

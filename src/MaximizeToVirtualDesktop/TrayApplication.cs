@@ -241,7 +241,7 @@ internal sealed class TrayApplication : Form
         }
 
         Trace.WriteLine($"TrayApplication: Hotkey pressed, toggling window {hwnd}");
-        _manager.Toggle(hwnd);
+        _manager.Toggle(hwnd, preferLayout: true);
     }
 
     private void OnPinHotkeyPressed()
@@ -495,6 +495,11 @@ internal sealed class TrayApplication : Form
 
         AppendSection(rtb, "Pin a Window to All Desktops",
             (pinKey, "Toggles pin/unpin so the focused window appears on every desktop."));
+
+        AppendSection(rtb, "Snap layouts (optional)",
+            ("Settings", "Choose hotkey or automatic mode, then fill one monitor with 2–6 windows using Snap Layouts, Win+Z or dragging."),
+            (maximizeKey, "Moves a complete layout together. Press again on any member to bring the group back."),
+            ("Close", "Closing one member returns the others to their original desktop."));
 
         AppendSection(rtb, "How It Works",
             ("Maximize", "The window moves to a new virtual desktop and is maximized full-screen."),
