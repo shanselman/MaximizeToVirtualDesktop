@@ -362,6 +362,66 @@ Scenario((ui, manager, tracker) =>
     Check(manager.CleanupScans == 2 && manager.Destroyed.SequenceEqual(new[] { b.Hwnd }),
         "On-time lifecycle scan handles a missed destroy event");
 });
+foreach (bool mouse in new[] { true, false })
+{
+    Scenario((ui, manager, tracker) =>
+    {
+        NativeMethods.Windows[b.Hwnd] = Max(b);
+        tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+        int reads = NativeMethods.ForegroundReads;
+        NativeMethods.LeftDown = mouse;
+        NativeMethods.Moving = !mouse;
+        Timer.FireAll();
+        Check(Timer.LastInterval == 1000 && NativeMethods.ForegroundReads == reads,
+            "A visible tracked window needs no foreground probe or fast polling during input");
+
+        // No destroy event. A passive scan should find the missing HWND without touching the Shell.
+        NativeMethods.Windows.Remove(b.Hwnd);
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        Check(manager.Destroyed.Count == 0 && Timer.LastInterval == 500,
+            "A missed destroy during input waits for a slower bounded retry");
+        NativeMethods.LeftDown = NativeMethods.Moving = false;
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        Check(manager.Destroyed.SequenceEqual(new[] { b.Hwnd }),
+            "The first unblocked retry handles the missed destroy");
+    });
+}
+Scenario((ui, manager, tracker) =>
+{
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.LeftDown = true;
+    Timer.FireAll();
+    Check(Timer.LastInterval == 500 && manager.Hidden.Count == 0,
+        "An input-blocked passive scan defers a newly hidden window");
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain();
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(Timer.LastInterval == 100 && manager.Restored.Count == 0,
+        "A queued restore preempts the slower retry and still waits for input to end");
+    NativeMethods.LeftDown = false;
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }), "Restore runs at the fast cadence after release");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var entry = tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+    manager.PendingHiddenCleanup = entry;
+    NativeMethods.Moving = true;
+    Timer.FireAll();
+    Check(Timer.LastInterval == 100 && manager.CleanupScans == 0,
+        "Blocked pending cleanup keeps the fast retry without touching the Shell");
+    NativeMethods.Moving = false;
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(manager.Hidden.SequenceEqual(new[] { b.Hwnd }), "Pending cleanup resumes after the move");
+});
 Scenario((ui, manager, tracker) =>
 {
     NativeMethods.Windows[b.Hwnd] = Max(b);
