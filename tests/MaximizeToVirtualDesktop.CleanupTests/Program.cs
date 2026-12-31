@@ -22,6 +22,67 @@ Check(f.Tracker.Count == 0 && TrackerPersistence.Saved.Count == 0, "Successful r
 Check(f.Vds.RemoveCalls == 2, "Successful retry is attempted exactly once");
 
 f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Vds.DuringRemove = () => f.Now += 1200;
+NativeMethods.Windows.Remove(f.Hwnd);
+f.Manager.CleanupStaleEntries();
+foreach (int delay in new[] { 1000, 2000, 4000, 8000, 16000, 30000, 30000 })
+{
+    int attempts = f.Vds.RemoveCalls;
+    f.Now += delay - 1;
+    f.Manager.CleanupStaleEntries();
+    Check(f.Vds.RemoveCalls == attempts, $"Stale scans respect the {delay} ms retry delay");
+    f.Now++;
+    f.Manager.CleanupStaleEntries();
+    Check(f.Vds.RemoveCalls == attempts + 1, $"Cleanup retries once after {delay} ms");
+}
+f.Vds.RemoveSucceeds = true;
+f.Now += 30000;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 0 && !f.Manager.HasPendingCleanup, "Cleanup can recover after reaching the cap");
+
+f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Manager.Restore(f.Hwnd);
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Vds.RemoveCalls == 2, "Observations cannot preempt an explicit restore's backoff");
+f.Manager.Toggle(f.Hwnd);
+Check(f.Vds.RemoveCalls == 3, "A new explicit restore retries immediately");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 0 && f.Vds.SwitchCalls == 1,
+    "An explicit retry resets backoff without replaying the return slide");
+
+f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Manager.Restore(f.Hwnd);
+f.Now += 1000;
+f.Vds.DuringLookup = () => f.Window.Moving = true;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 1, "Input during a retry defers removal");
+f.Window.Moving = false;
+f.Vds.DuringLookup = null;
+f.Vds.RemoveSucceeds = true;
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 0, "An input deferral still lasts one second after a Shell failure");
+
+f = new Fixture(tracked: false);
+f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Vds.MoveSucceeds = false;
+f.Vds.RemoveSucceeds = false;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+f.Vds.RemoveSucceeds = true;
+f.Manager.RestoreAll();
+Check(f.Vds.RemoveCalls == 2 && f.Tracker.Count == 0
+    && NativeMethods.PlacementWrites == 0 && NativeMethods.ForegroundWrites == 0,
+    "Restore All retries pending rollback immediately without taking over the window");
+
+f = new Fixture();
 f.Window.Visible = false;
 f.Manager.HandleWindowHidden(f.Hwnd);
 Check(f.Tracker.Count == 0 && NativeMethods.IsWindow(f.Hwnd), "Hidden window remains alive after cleanup");

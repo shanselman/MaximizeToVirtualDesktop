@@ -18,10 +18,13 @@ internal sealed class FullScreenManager
     private bool _operationInProgress;
     internal bool IsBusy => _operationInProgress;
     internal NormalMaximizeIntent NormalClicks { get; } = new();
+    private const int CleanupRetryMs = 1000;
+    private const int MaxCleanupRetryMs = 30_000;
     private enum CleanupReason { Restore, ObservedRestore, Hidden, Destroyed, Rollback }
     private sealed record CleanupRequest(TrackingEntry Entry, CleanupReason Reason)
     {
         public long RetryAt { get; set; }
+        public int FailureDelayMs { get; set; } = CleanupRetryMs;
         public bool SwitchedBack { get; set; }
     }
     private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
@@ -352,12 +355,19 @@ internal sealed class FullScreenManager
         if (entry == null) return;
         if (reason == CleanupReason.Restore) CancelMaximize(entry);
         var request = _pendingCleanup.GetValueOrDefault(hwnd);
-        // Visibility observations must not replace a durable user or rollback request.
-        if (request != null && ReferenceEquals(request.Entry, entry)
-            && (request.Reason == CleanupReason.Rollback ||
-                (request.Reason == CleanupReason.Restore && reason is CleanupReason.ObservedRestore or CleanupReason.Hidden)))
+        if (request != null && !ReferenceEquals(request.Entry, entry)) request = null;
+        // A fresh user request can retry now. Keep rollback semantics and any completed switch.
+        if (reason == CleanupReason.Restore && request?.Reason is CleanupReason.Restore or CleanupReason.Rollback)
+        {
+            request.FailureDelayMs = CleanupRetryMs;
+            TryCompleteCleanup(request);
             return;
-        if (request == null || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
+        }
+        // Visibility observations must not replace a durable user or rollback request.
+        if (request?.Reason == CleanupReason.Rollback ||
+            (request?.Reason == CleanupReason.Restore && reason is CleanupReason.ObservedRestore or CleanupReason.Hidden))
+            return;
+        if (request?.Reason != reason)
         {
             request = new CleanupRequest(entry, reason);
             _pendingCleanup[hwnd] = request;
@@ -412,7 +422,7 @@ internal sealed class FullScreenManager
             _pendingCleanup.Remove(entry.Hwnd);
             return;
         }
-        request.RetryAt = _tickCount() + 1000;
+        request.RetryAt = _tickCount() + CleanupRetryMs;
         bool alive = NativeMethods.MatchesWindow(entry.Identity);
         if (InputActive(entry, alive)) return;
         if (request.Reason == CleanupReason.Destroyed && alive) return;
@@ -433,11 +443,19 @@ internal sealed class FullScreenManager
             return true;
         }
         bool restore = request.Reason is CleanupReason.Restore or CleanupReason.ObservedRestore;
-        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId, out var currentBefore,
-                () => CanRemove(request, afterLookup: true), restore ? SwitchBack : null))
+        bool deferred = false;
+        bool CanRemoveAfterLookup()
         {
-            // Count backoff from the end of a slow Shell failure.
-            request.RetryAt = _tickCount() + 1000;
+            deferred = !CanRemove(request, afterLookup: true);
+            return !deferred;
+        }
+        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId, out var currentBefore,
+                CanRemoveAfterLookup, restore ? SwitchBack : null))
+        {
+            // Measure from the end of the Shell call. Input can start during lookup
+            // and should only defer cleanup for the usual one second.
+            request.RetryAt = _tickCount() + (deferred ? CleanupRetryMs : request.FailureDelayMs);
+            if (!deferred) request.FailureDelayMs = Math.Min(request.FailureDelayMs * 2, MaxCleanupRetryMs);
             return;
         }
 
