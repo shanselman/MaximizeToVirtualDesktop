@@ -582,6 +582,7 @@ Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 1 && f.Vds.MoveCalls == 2
     && f.Window.Desktop == f.Original && FormsTimer.Running.Count == 0,
     "A failed switch moves the one window back and rolls the desktop back");
 
+SnapLayoutTests.Run(Check);
 Console.WriteLine($"PASS: {assertions} production manager/tracker assertions with platform fakes.");
 
 internal sealed class Fixture

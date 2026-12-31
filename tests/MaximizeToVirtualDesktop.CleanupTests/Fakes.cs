@@ -24,11 +24,6 @@ namespace MaximizeToVirtualDesktop
         internal static int Releases;
         public static int ReleaseComObject(object value) => ++Releases;
     }
-    internal sealed class AppSettings
-    {
-        public bool ShowSwitchPopup { get; set; }
-        public bool AnimateDesktopSwitches { get; set; } = true;
-    }
     internal static class NotificationOverlay
     {
         public static void ShowNotification(string title, string text = "", IntPtr hwnd = default) { }
@@ -47,7 +42,7 @@ namespace MaximizeToVirtualDesktop
     {
         public Guid Current;
         public bool RemoveSucceeds = true, MoveSucceeds = true, SwitchSucceeds = true;
-        public int RemoveCalls, MoveCalls, DesktopReads;
+        public int RemoveCalls, MoveCalls, DesktopReads, FailMoveAt;
         public readonly HashSet<Guid> Desktops = new();
         public Action? DuringRemove, DuringLookup, DuringRead, DuringSwitch;
         public bool CurrentUnavailable;
@@ -68,7 +63,8 @@ namespace MaximizeToVirtualDesktop
         public bool MoveWindowToDesktop(IntPtr hwnd, IVirtualDesktop desktop)
         {
             MoveCalls++;
-            if (!MoveSucceeds || !NativeMethods.Windows.TryGetValue(hwnd, out var w)) return false;
+            if (!MoveSucceeds || MoveCalls == FailMoveAt
+                || !NativeMethods.Windows.TryGetValue(hwnd, out var w)) return false;
             w.Desktop = ((FakeDesktop)desktop).Id;
             return true;
         }
@@ -120,7 +116,8 @@ namespace MaximizeToVirtualDesktop
             return WindowPinned.HasValue;
         }
         public bool? IsWindowPinned(IntPtr hwnd, bool includeApp = false)
-            => includeApp && AppPinned ? true : WindowPinned;
+            => (includeApp && AppPinned) || NativeMethods.Windows.GetValueOrDefault(hwnd)?.Pinned == true
+                ? true : WindowPinned;
         public bool PinWindow(IntPtr hwnd) { PinWrites++; WindowPinned = true; return true; }
         public bool UnpinWindow(IntPtr hwnd) { PinWrites++; WindowPinned = false; return true; }
     }
@@ -136,6 +133,8 @@ namespace MaximizeToVirtualDesktop.Interop
             public int ProcessId = 100;
             public uint ThreadId = 200;
             public bool Visible = true, Minimized, Moving, Elevated, PlacementUnavailable;
+            public bool Arranged = true, Pinned;
+            public System.Drawing.Rectangle Bounds;
             public bool CloakKnown = true;
             public uint Cloak;
             public Guid Desktop;
@@ -146,6 +145,7 @@ namespace MaximizeToVirtualDesktop.Interop
         public static bool MouseDown;
         public static IntPtr Foreground;
         public const int VK_LBUTTON = 1, SW_MAXIMIZE = 3;
+        public const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, VK_X = 0x58, VK_P = 0x50;
         public const uint SW_SHOWNORMAL = 1;
         public record struct RECT(int Left, int Top, int Right, int Bottom);
         public struct WINDOWPLACEMENT
@@ -173,6 +173,12 @@ namespace MaximizeToVirtualDesktop.Interop
         public static short GetAsyncKeyState(int key) => MouseDown ? unchecked((short)0x8000) : (short)0;
         public static IntPtr GetForegroundWindow() => Foreground != 0 ? Foreground : Windows.Keys.FirstOrDefault();
         public static bool IsForegroundRoot(IntPtr hwnd) => GetForegroundWindow() == hwnd;
+        public static bool IsWindowArranged(nint hwnd) => Windows[hwnd].Arranged;
+        public static SnapWindow[] FindSnapLayout(nint anchor, int maxWindows)
+            => IsForegroundRoot(anchor)
+                ? SnapLayoutMatcher.Find(new(0, 0, 1200, 800),
+                    Windows.Select(w => new SnapWindow(w.Key, w.Value.Bounds)).ToArray(), anchor, maxWindows, 0)
+                : [];
         public static bool GetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement)
         {
             if (!Windows.TryGetValue(hwnd, out var w) || w.PlacementUnavailable) return false;

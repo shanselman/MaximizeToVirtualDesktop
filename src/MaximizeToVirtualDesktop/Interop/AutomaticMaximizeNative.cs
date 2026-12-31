@@ -26,7 +26,7 @@ internal static partial class NativeMethods
         return value != 0 || Marshal.GetLastPInvokeError() == 0;
     }
 
-    internal static unsafe AutomaticMaximizeSnapshot ReadAutomaticMaximizeSnapshot(WindowIdentity window,
+    internal static AutomaticMaximizeSnapshot ReadAutomaticMaximizeSnapshot(WindowIdentity window,
         bool validatedRoot = false)
     {
         bool maximized = false;
@@ -45,21 +45,30 @@ internal static partial class NativeMethods
         if (cloak != 0) return Reject($"cloaked:0x{cloak:X}");
         // Exact root equality, not just PID equality: hosts can own unrelated windows.
         if (!IsForegroundRoot(window.Hwnd)) return Reject("not-foreground");
-        if (window.Hwnd == GetShellWindow()) return Reject("shell-window");
-        const int capacity = 256;
-        char* buffer = stackalloc char[capacity];
-        int length = GetClassName(window.Hwnd, buffer, capacity);
-        if (length == 0) return Reject("class-unavailable");
-        var className = new ReadOnlySpan<char>(buffer, length);
-        if (className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
-            return Reject("shell-surface");
-        if (!TryReadAutomaticStyle(window.Hwnd, -16, out uint style)
-            || !TryReadAutomaticStyle(window.Hwnd, -20, out uint extendedStyle))
-            return Reject("style-unavailable");
-        if ((style & 0x40000000u) != 0) return Reject("child-style"); // WS_CHILD
-        if ((extendedStyle & (0x00000080u | 0x08000000u)) != 0)
-            return Reject("tool-or-noactivate"); // WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE
+        if (ApplicationWindowRejection(window.Hwnd, out _, out _) is { } reason) return Reject(reason);
         if (!MatchesWindow(window)) return Reject("identity-changed");
         return new(window, maximized, true, "eligible");
+    }
+
+    private static unsafe string? ApplicationWindowRejection(nint hwnd, out uint style, out bool taskbar)
+    {
+        style = 0;
+        taskbar = false;
+        if (hwnd == GetShellWindow()) return "shell-window";
+        const int capacity = 256;
+        char* buffer = stackalloc char[capacity];
+        int length = GetClassName(hwnd, buffer, capacity);
+        if (length == 0) return "class-unavailable";
+        var className = new ReadOnlySpan<char>(buffer, length);
+        taskbar = className is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
+        if (taskbar || className is "Progman" or "WorkerW")
+            return "shell-surface";
+        if (!TryReadAutomaticStyle(hwnd, -16, out style)
+            || !TryReadAutomaticStyle(hwnd, -20, out uint extendedStyle))
+            return "style-unavailable";
+        if ((style & 0x40000000u) != 0) return "child-style"; // WS_CHILD
+        if ((extendedStyle & (0x00000080u | 0x08000000u)) != 0)
+            return "tool-or-noactivate"; // WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE
+        return null;
     }
 }

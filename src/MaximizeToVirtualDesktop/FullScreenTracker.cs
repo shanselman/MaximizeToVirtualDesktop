@@ -10,7 +10,8 @@ internal sealed record TrackingEntry(
     Guid TempDesktopId,
     IVirtualDesktop TempDesktop,
     string? ProcessName,
-    NativeMethods.WINDOWPLACEMENT OriginalPlacement)
+    NativeMethods.WINDOWPLACEMENT OriginalPlacement,
+    bool IsSnapLayout = false)
 {
     public IntPtr Hwnd => Identity.Hwnd;
 }
@@ -37,12 +38,17 @@ internal sealed class FullScreenTracker
         lock (_lock) return _entries.GetValueOrDefault(hwnd);
     }
 
-    public void Track(TrackingEntry entry)
+    public void Track(TrackingEntry entry) => TrackDesktop([entry]);
+
+    // A layout owns one Shell desktop and one COM reference, but each HWND
+    // needs its own identity for event routing and lifecycle checks.
+    public void TrackDesktop(TrackingEntry[] entries)
     {
         lock (_lock)
         {
-            _entries[entry.Hwnd] = entry;
-            Trace.WriteLine($"FullScreenTracker: Now tracking {entry.Hwnd} (total: {_entries.Count})");
+            foreach (var entry in entries)
+                _entries[entry.Hwnd] = entry;
+            Trace.WriteLine($"FullScreenTracker: Tracking {entries.Length} new window(s) (total: {_entries.Count})");
         }
         // Always save new ownership immediately, even during a batch.
         PersistToDisk();
@@ -69,6 +75,11 @@ internal sealed class FullScreenTracker
             if (!_entries.TryGetValue(expected.Hwnd, out var current)
                 || !ReferenceEquals(current, expected)) return false;
             _entries.Remove(expected.Hwnd);
+            if (expected.IsSnapLayout)
+            {
+                foreach (var entry in _entries.Values)
+                    if (entry.TempDesktopId == expected.TempDesktopId) _entries.Remove(entry.Hwnd);
+            }
             if (_removalBatchDepth > 0)
             {
                 _removalsPending = true;
@@ -87,7 +98,7 @@ internal sealed class FullScreenTracker
     {
         lock (_lock)
         {
-            foreach (var entry in _entries.Values)
+            foreach (var entry in _entries.Values.DistinctBy(e => e.TempDesktopId))
             {
                 try { Marshal.ReleaseComObject(entry.TempDesktop); } catch { }
             }
@@ -118,7 +129,7 @@ internal sealed class FullScreenTracker
             _removalsPending = false;
             snapshot = new(_entries.Count);
             var now = DateTime.UtcNow;
-            foreach (var entry in _entries.Values)
+            foreach (var entry in _entries.Values.DistinctBy(e => e.TempDesktopId))
                 snapshot.Add(new(entry.TempDesktopId, entry.ProcessName, now));
         }
         TrackerPersistence.Save(snapshot);

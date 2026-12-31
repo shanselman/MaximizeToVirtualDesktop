@@ -3,12 +3,15 @@ using MaximizeToVirtualDesktop.Interop;
 namespace MaximizeToVirtualDesktop;
 
 /// <summary>
-/// Modal settings dialog for configuring hotkeys and maximize-button behavior.
+/// Modal settings dialog for configuring hotkeys and desktop behavior.
 /// Call <see cref="ApplyToSettings"/> after <c>ShowDialog</c> returns <c>DialogResult.OK</c>.
 /// </summary>
 internal sealed class SettingsDialog : Form
 {
     private readonly AppSettings _settings;
+    private readonly ComboBox _cmbSnapMode;
+    private readonly CheckBox _chkIncludeManualLayouts;
+    private readonly NumericUpDown _numSnapMaxWindows, _numSnapDelay;
 
     private readonly CheckBox _chkHotkeyCtrl, _chkHotkeyAlt, _chkHotkeyShift, _chkHotkeyWin;
     private readonly ComboBox _cmbHotkeyKey;
@@ -94,6 +97,62 @@ internal sealed class SettingsDialog : Form
         grpBehavior.Controls.Add(_chkAnimateDesktopSwitches);
         y += grpBehavior.Height + 12;
 
+        var grpSnap = new GroupBox { Text = "Snap layouts", Location = new Point(margin, y), Size = new Size(grpW, 142) };
+        Controls.Add(grpSnap);
+        var hint = new Label
+        {
+            Text = "Snap or drag windows to fill one monitor's work area.",
+            AutoSize = true,
+            Location = new Point(10, 22),
+        };
+        var modeLabel = new Label { Text = "Move to new desktop", AutoSize = true, Location = new Point(10, 48) };
+        _cmbSnapMode = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Location = new Point(150, 45),
+            Width = grpW - 162,
+            Items = { "Off", "Maximize hotkey only", "Automatically or with the maximize hotkey" },
+            SelectedIndex = (int)settings.SnapLayoutMode,
+        };
+        var limitLabel = new Label { Text = "Maximum windows", AutoSize = true, Location = new Point(10, 81) };
+        _numSnapMaxWindows = new NumericUpDown
+        {
+            Minimum = AppSettings.MinLayoutWindows,
+            Maximum = AppSettings.MaxLayoutWindows,
+            Value = settings.SnapMaxWindows,
+            Location = new Point(150, 78),
+            Width = 60,
+        };
+        var delayLabel = new Label { Text = "Auto delay (ms)", AutoSize = true, Location = new Point(240, 81) };
+        _numSnapDelay = new NumericUpDown
+        {
+            Minimum = AppSettings.MinSnapDelayMs,
+            Maximum = AppSettings.MaxSnapDelayMs,
+            Increment = 100,
+            Value = settings.SnapDelayMs,
+            Location = new Point(368, 78),
+            Width = 80,
+        };
+        _chkIncludeManualLayouts = new CheckBox
+        {
+            Text = "Include manually tiled windows",
+            AutoSize = true,
+            Checked = settings.IncludeManualLayouts,
+            Location = new Point(10, 111),
+        };
+        grpSnap.Controls.AddRange([hint, modeLabel, _cmbSnapMode, limitLabel, _numSnapMaxWindows, delayLabel,
+            _numSnapDelay, _chkIncludeManualLayouts]);
+        void UpdateSnapOptions()
+        {
+            var mode = (SnapLayoutMode)_cmbSnapMode.SelectedIndex;
+            limitLabel.Enabled = _numSnapMaxWindows.Enabled = mode != SnapLayoutMode.Off;
+            _chkIncludeManualLayouts.Enabled = mode != SnapLayoutMode.Off;
+            delayLabel.Enabled = _numSnapDelay.Enabled = mode == SnapLayoutMode.Automatic;
+        }
+        _cmbSnapMode.SelectedIndexChanged += (_, _) => UpdateSnapOptions();
+        UpdateSnapOptions();
+        y += grpSnap.Height + 12;
+
         // Manage Startup group
         var grpStartup = new GroupBox { Text = "Manage Startup", Location = new Point(margin, y), Size = new Size(grpW, 70) };
         Controls.Add(grpStartup);
@@ -156,6 +215,18 @@ internal sealed class SettingsDialog : Form
         PerformLayout();
     }
 
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        var area = Screen.FromControl(this).WorkingArea;
+        if (Height <= area.Height && Width <= area.Width) return;
+
+        AutoScroll = true;
+        Size = new Size(Math.Min(Width + SystemInformation.VerticalScrollBarWidth, area.Width),
+            Math.Min(Height, area.Height));
+        CenterToScreen();
+    }
+
     private static (CheckBox ctrl, CheckBox alt, CheckBox shift, CheckBox win, ComboBox key)
         AddHotkeyRow(GroupBox grp, uint modifiers, uint vk)
     {
@@ -194,6 +265,12 @@ internal sealed class SettingsDialog : Form
 
     private void ResetDefaults()
     {
+        var defaults = new AppSettings();
+        _cmbSnapMode.SelectedIndex = (int)defaults.SnapLayoutMode;
+        _chkIncludeManualLayouts.Checked = defaults.IncludeManualLayouts;
+        _numSnapMaxWindows.Value = defaults.SnapMaxWindows;
+        _numSnapDelay.Value = defaults.SnapDelayMs;
+
         _chkHotkeyCtrl.Checked  = true;
         _chkHotkeyAlt.Checked   = true;
         _chkHotkeyShift.Checked = true;
@@ -266,6 +343,11 @@ internal sealed class SettingsDialog : Form
     /// <summary>Writes the dialog's current values back into the <see cref="AppSettings"/> object.</summary>
     public void ApplyToSettings()
     {
+        _settings.SnapLayoutMode       = (SnapLayoutMode)_cmbSnapMode.SelectedIndex;
+        _settings.IncludeManualLayouts = _chkIncludeManualLayouts.Checked;
+        _settings.SnapMaxWindows       = (int)_numSnapMaxWindows.Value;
+        _settings.SnapDelayMs          = (int)_numSnapDelay.Value;
+
         _settings.HotkeyModifiers    = BuildModifiers(_chkHotkeyCtrl, _chkHotkeyAlt, _chkHotkeyShift, _chkHotkeyWin);
         _settings.HotkeyKey          = _cmbHotkeyKey.SelectedIndex >= 0 ? SupportedKeys[_cmbHotkeyKey.SelectedIndex].Vk : NativeMethods.VK_X;
         _settings.PinHotkeyModifiers = BuildModifiers(_chkPinCtrl, _chkPinAlt, _chkPinShift, _chkPinWin);

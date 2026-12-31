@@ -58,8 +58,14 @@ namespace MaximizeToVirtualDesktop
         public const int ProcessId = 1;
         public static long TickCount64 { get; set; }
     }
-    internal sealed class AppSettings { public bool InvertShiftClick { get; set; } = true; }
-    internal sealed record TrackingEntry(WindowIdentity Identity, Guid TempDesktopId)
+    internal enum SnapLayoutMode { Off, Hotkey, Automatic }
+    internal sealed class AppSettings
+    {
+        public bool InvertShiftClick { get; set; } = true;
+        public SnapLayoutMode SnapLayoutMode { get; set; }
+        public int SnapDelayMs { get; set; } = 600;
+    }
+    internal sealed record TrackingEntry(WindowIdentity Identity, Guid TempDesktopId, bool IsSnapLayout = false)
     { public IntPtr Hwnd => Identity.Hwnd; }
     internal sealed class FullScreenTracker
     {
@@ -72,6 +78,9 @@ namespace MaximizeToVirtualDesktop
     internal sealed class FullScreenManager
     {
         public bool IsBusy { get; set; }
+        public bool CanObserveSnapLayout => !IsBusy;
+        public readonly List<WindowIdentity> Layouts = new();
+        public void MoveSnapLayout(WindowIdentity window) => Layouts.Add(window);
         public NormalMaximizeIntent NormalClicks { get; } = new();
         public readonly List<IntPtr> Maximized = new(), Restored = new(), Destroyed = new();
         public readonly List<IntPtr> Hidden = new();
@@ -140,6 +149,7 @@ namespace MaximizeToVirtualDesktop.Interop
         internal static bool MatchesWindow(WindowIdentity window)
             => window.IsValid && ReadWindowIdentity(window.Hwnd) == window;
         internal static bool IsTopLevelWindow(IntPtr hwnd) => Windows.ContainsKey(hwnd);
+        internal static bool IsWindowArranged(IntPtr hwnd) => Windows.ContainsKey(hwnd);
         internal static bool IsForegroundRoot(IntPtr hwnd) => hwnd != IntPtr.Zero && Foreground == hwnd;
         internal static bool IsMoveSizeActive(WindowIdentity window) => Moving;
         internal static short GetAsyncKeyState(int key)

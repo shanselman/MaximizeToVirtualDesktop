@@ -11,5 +11,6 @@
     <Compile Include="../../src/MaximizeToVirtualDesktop/Interop/*Native*.cs" Link="Interop/%(Filename)%(Extension)" />
     <Compile Include="../../src/MaximizeToVirtualDesktop/NormalMaximizeIntent.cs" Link="NormalMaximizeIntent.cs" />
     <Compile Include="../../src/MaximizeToVirtualDesktop/AutomaticMaximizePolicy.cs" Link="AutomaticMaximizePolicy.cs" />
+    <Compile Include="../../src/MaximizeToVirtualDesktop/SnapLayoutMatcher.cs" Link="SnapLayoutMatcher.cs" />
   </ItemGroup>
 </Project>
