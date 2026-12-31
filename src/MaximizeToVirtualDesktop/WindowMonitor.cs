@@ -14,8 +14,7 @@ internal sealed class WindowMonitor : IDisposable
     private readonly AppSettings _settings;
     private readonly NativeMethods.WinEventProc _eventProc;
     private readonly List<IntPtr> _hooks = new();
-    // Poll quickly only while there is queued work; otherwise wake once a second for the
-    // lifecycle scan. A 100 ms timer that never stops costs 10 wakeups/s on an idle machine.
+    // Reconcile queued work quickly, scan tracked windows once a second and stop when idle.
     private const int ActiveIntervalMs = 100;
     private const int IdleIntervalMs = 1000;
     private readonly System.Windows.Forms.Timer _timer;
@@ -81,7 +80,16 @@ internal sealed class WindowMonitor : IDisposable
         }
         _automatic.Seed(NativeMethods.ReadAutomaticMaximizeSnapshot(
             NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow())));
-        _timer.Start();
+        _manager.LifecycleChecksChanged += OnLifecycleChecksChanged;
+        OnLifecycleChecksChanged(_manager.NeedsLifecycleChecks);
+    }
+
+    private void OnLifecycleChecksChanged(bool needed)
+    {
+        // A hotkey can start tracking without a corresponding WinEvent.
+        _nextLifecycleScan = 0;
+        if (!needed && _hidden.HasCandidates) _hidden.RetainOnly(Array.Empty<WindowIdentity>());
+        ScheduleTick(HasQueuedWork);
     }
 
     private void AddHook(uint first, uint last)
@@ -389,18 +397,27 @@ internal sealed class WindowMonitor : IDisposable
 
     private void ScheduleTick(bool active)
     {
+        if (_disposed) return;
+        if (!active && !_manager.NeedsLifecycleChecks)
+        {
+            _timer.Stop();
+            _timer.Interval = IdleIntervalMs;
+            return;
+        }
+
         // Changing a running WinForms timer's interval restarts it. A short
         // burst just before a lifecycle scan must not postpone it another second.
         int interval = active ? ActiveIntervalMs : IdleIntervalMs;
         long remaining = _nextLifecycleScan - Environment.TickCount64;
         if (remaining <= 0) interval = ActiveIntervalMs; // Input or a COM call deferred a due scan.
         else if (remaining < interval) interval = (int)remaining;
-        if (!_disposed && _timer.Interval != interval) _timer.Interval = interval;
+        if (_timer.Interval != interval) _timer.Interval = interval;
+        if (!_timer.Enabled) _timer.Start();
     }
 
     private void WakeFor(PostedEvent e)
     {
-        if (_timer.Interval <= ActiveIntervalMs) return;
+        if (_timer.Enabled && _timer.Interval <= ActiveIntervalMs) return;
         if (e.Entry != null || e.Type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
             || e.Type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND || _manager.NormalClicks.HasIntent(e.Hwnd))
             ScheduleTick(active: true);
@@ -432,6 +449,7 @@ internal sealed class WindowMonitor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _manager.LifecycleChecksChanged -= OnLifecycleChecksChanged;
         _timer.Stop();
         _timer.Dispose();
         UnhookAll();

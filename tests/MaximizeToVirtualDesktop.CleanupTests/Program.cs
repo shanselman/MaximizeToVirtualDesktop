@@ -94,6 +94,56 @@ f.Manager.CleanupStaleEntries();
 Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2 && NativeMethods.PlacementWrites == 1,
     "An explicit toggle still retries while the tracked window is maximized");
 
+f = new Fixture(tracked: false);
+var lifecycle = new List<bool>();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+f.Manager.Toggle(f.Hwnd);
+Check(lifecycle.SequenceEqual([true]), "First hotkey toggle starts lifecycle checks");
+f.Vds.RemoveSucceeds = false;
+f.Manager.RestoreAll();
+Check(lifecycle.SequenceEqual([true]), "Failed removal keeps lifecycle checks running");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(lifecycle.SequenceEqual([true, false]), "Last successful retry stops both periodic checks");
+f.Manager.Toggle(f.Hwnd);
+f.Manager.ResetAfterExplorerRestart();
+Check(lifecycle.SequenceEqual([true, false, true, false]), "Explorer reset stops lifecycle checks");
+
+f = new Fixture();
+f.TrackAnother(2000);
+lifecycle.Clear();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+NativeMethods.Windows.Remove(2000);
+f.Manager.HandleWindowDestroyed(2000);
+Check(lifecycle.Count == 0 && f.Manager.NeedsLifecycleChecks, "Closing one of two windows keeps monitoring");
+NativeMethods.Windows.Remove(f.Hwnd);
+f.Vds.RemoveSucceeds = false;
+f.Manager.HandleWindowDestroyed(f.Hwnd);
+Check(lifecycle.Count == 0 && f.Manager.HasPendingCleanup, "Last close keeps monitoring until removal succeeds");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1001;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(lifecycle.SequenceEqual([false]) && !f.Manager.NeedsLifecycleChecks,
+    "The monitor retry stops checks after the last close");
+
+f = new Fixture();
+lifecycle.Clear();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+NativeMethods.Windows[2000] = new NativeMethods.Window { Desktop = f.Original };
+f.Vds.DuringRead = f.Manager.ResetAfterExplorerRestart;
+f.Manager.Toggle(2000);
+Check(!f.Tracker.IsTracked(f.Hwnd) && f.Tracker.IsTracked(2000) && lifecycle.Count == 0,
+    "Explorer reset during a new toggle must not leave checks disabled for the new window");
+
+f = new Fixture();
+lifecycle.Clear();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+f.Vds.DuringRemove = f.Manager.ResetAfterExplorerRestart;
+NativeMethods.Windows.Remove(f.Hwnd);
+f.Manager.HandleWindowDestroyed(f.Hwnd);
+Check(lifecycle.SequenceEqual([false]), "Explorer reset during last close signals idle only once");
+
 f = new Fixture();
 f.Vds.RemoveSucceeds = false;
 f.Manager.Restore(f.Hwnd);
