@@ -14,8 +14,7 @@ internal sealed class WindowMonitor : IDisposable
     private readonly AppSettings _settings;
     private readonly NativeMethods.WinEventProc _eventProc;
     private readonly List<IntPtr> _hooks = new();
-    // Poll quickly only while there is queued work; otherwise wake once a second for the
-    // lifecycle scan. A 100 ms timer that never stops costs 10 wakeups/s on an idle machine.
+    // Reconcile queued work quickly, scan tracked windows once a second and stop when idle.
     private const int ActiveIntervalMs = 100;
     private const int IdleIntervalMs = 1000;
     private readonly System.Windows.Forms.Timer _timer;
@@ -81,7 +80,16 @@ internal sealed class WindowMonitor : IDisposable
         }
         _automatic.Seed(NativeMethods.ReadAutomaticMaximizeSnapshot(
             NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow())));
-        _timer.Start();
+        _manager.LifecycleChecksChanged += OnLifecycleChecksChanged;
+        OnLifecycleChecksChanged(_manager.NeedsLifecycleChecks);
+    }
+
+    private void OnLifecycleChecksChanged(bool needed)
+    {
+        // A hotkey can start tracking without a corresponding WinEvent.
+        _nextLifecycleScan = 0;
+        if (!needed && _hidden.HasCandidates) _hidden.RetainOnly(Array.Empty<WindowIdentity>());
+        ScheduleTick(HasQueuedWork);
     }
 
     private void AddHook(uint first, uint last)
@@ -171,20 +179,19 @@ internal sealed class WindowMonitor : IDisposable
         // the debounce and does not need an eligibility snapshot.
         bool sample = entry == null && (location || type == NativeMethods.EVENT_SYSTEM_MOVESIZESTART
             || foregroundVisibility);
+        var snapshot = sample ? NativeMethods.ReadAutomaticMaximizeSnapshot(window, validatedRoot: true) : default;
+        // A queued change takes precedence over the delivered baseline. Keep the
+        // first transition's time and modifier, and never skip native click intent.
+        if (location && snapshot.Eligible && !_manager.NormalClicks.MayHaveIntent(hwnd)
+            && (_lastPosted == null ? _automatic.IsKnownState(window, snapshot.Maximized)
+                : _lastPosted.Type == type && _lastPosted.Sample == snapshot)) return;
+
         bool trigger = false;
-        if (location && entry == null && !_manager.IsBusy)
+        if (location && snapshot.Eligible && snapshot.Maximized && !_manager.IsBusy)
         {
             bool shift = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
             trigger = _settings.InvertShiftClick ? !shift : shift;
         }
-        var snapshot = sample ? NativeMethods.ReadAutomaticMaximizeSnapshot(window, validatedRoot: true) : default;
-        // Read every potentially relevant transition. An unchanged eligible
-        // normal state has no effect if there is no click or queued invalidation.
-        if (location && snapshot.Eligible && !snapshot.Maximized
-            && !_manager.NormalClicks.MayHaveIntent(hwnd)
-            && (_lastPosted == null ? _automatic.IsKnownNormal(window)
-                : _lastPosted.Type == type && _lastPosted.Sample.Eligible
-                    && !_lastPosted.Sample.Maximized && _lastPosted.Window == window)) return;
 
         Post(new(this, type, hwnd)
         {
@@ -288,9 +295,10 @@ internal sealed class WindowMonitor : IDisposable
                 }
             }
 
-            if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return;
-            var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
-            if (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground)) return;
+            // A passive scan can check identity and visibility without probing the
+            // foreground input queue. Keep the fast input guard for pending work.
+            bool passiveScan = !HasQueuedWork && !_manager.HasPendingCleanup && !_hidden.HasCandidates;
+            if (!passiveScan && ForegroundInputActive()) return;
 
             foreach (var pair in _destroyed.ToArray())
             {
@@ -354,7 +362,19 @@ internal sealed class WindowMonitor : IDisposable
                 foreach (var entry in entries)
                 {
                     if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry)) continue;
-                    if (!NativeMethods.MatchesWindow(entry.Identity))
+                    bool alive = NativeMethods.MatchesWindow(entry.Identity);
+                    if (passiveScan)
+                    {
+                        if (alive && NativeMethods.IsWindowVisible(entry.Hwnd)) continue;
+                        // A missed destroy or hide needs the same guard before Shell calls.
+                        if (ForegroundInputActive())
+                        {
+                            _nextLifecycleScan = scanStart + 500;
+                            return;
+                        }
+                        passiveScan = false;
+                    }
+                    if (!alive)
                     {
                         _manager.HandleWindowDestroyed(entry.Hwnd);
                         continue;
@@ -376,6 +396,13 @@ internal sealed class WindowMonitor : IDisposable
             _reconciling = false;
             ScheduleTick(HasQueuedWork);
         }
+
+        static bool ForegroundInputActive()
+        {
+            if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return true;
+            var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
+            return foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground);
+        }
     }
 
     private void LogRejectedAutomaticSample(AutomaticMaximizeSnapshot sample)
@@ -389,18 +416,27 @@ internal sealed class WindowMonitor : IDisposable
 
     private void ScheduleTick(bool active)
     {
+        if (_disposed) return;
+        if (!active && !_manager.NeedsLifecycleChecks)
+        {
+            _timer.Stop();
+            _timer.Interval = IdleIntervalMs;
+            return;
+        }
+
         // Changing a running WinForms timer's interval restarts it. A short
         // burst just before a lifecycle scan must not postpone it another second.
         int interval = active ? ActiveIntervalMs : IdleIntervalMs;
         long remaining = _nextLifecycleScan - Environment.TickCount64;
         if (remaining <= 0) interval = ActiveIntervalMs; // Input or a COM call deferred a due scan.
         else if (remaining < interval) interval = (int)remaining;
-        if (!_disposed && _timer.Interval != interval) _timer.Interval = interval;
+        if (_timer.Interval != interval) _timer.Interval = interval;
+        if (!_timer.Enabled) _timer.Start();
     }
 
     private void WakeFor(PostedEvent e)
     {
-        if (_timer.Interval <= ActiveIntervalMs) return;
+        if (_timer.Enabled && _timer.Interval <= ActiveIntervalMs) return;
         if (e.Entry != null || e.Type == NativeMethods.EVENT_OBJECT_LOCATIONCHANGE
             || e.Type == NativeMethods.EVENT_SYSTEM_MOVESIZEEND || _manager.NormalClicks.HasIntent(e.Hwnd))
             ScheduleTick(active: true);
@@ -432,6 +468,7 @@ internal sealed class WindowMonitor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _manager.LifecycleChecksChanged -= OnLifecycleChecksChanged;
         _timer.Stop();
         _timer.Dispose();
         UnhookAll();

@@ -80,10 +80,25 @@ void Scenario(Action<Control, FullScreenManager, FullScreenTracker> body, bool i
     NativeMethods.Foreground = a.Hwnd;
     var ui = new Control();
     var manager = new FullScreenManager();
-    var tracker = new FullScreenTracker();
+    var tracker = new FullScreenTracker(() => manager.SetLifecycleChecks(true));
     using var monitor = new WindowMonitor(manager, tracker, ui, new AppSettings());
     monitor.Start();
     body(ui, manager, tracker);
+}
+int AdvanceMonitor(int milliseconds)
+{
+    long end = TestEnvironment.TickCount64 + milliseconds;
+    int ticks = 0;
+    while (Timer.Running && Timer.NextTick <= end)
+    {
+        if (Timer.NextTick <= TestEnvironment.TickCount64)
+            throw new InvalidOperationException("Monitor timer did not advance");
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        ticks++;
+    }
+    TestEnvironment.TickCount64 = end;
+    return ticks;
 }
 void Ready(Control ui, WindowIdentity window)
 {
@@ -246,16 +261,32 @@ Scenario((ui, manager, tracker) =>
 Scenario((ui, manager, tracker) =>
 {
     Timer.FireAll();
-    Check(Timer.LastInterval == 1000, "Idle monitor backs off to the lifecycle cadence");
+    Check(!Timer.Running, "The monitor does not poll before the first window or event");
     NativeMethods.Windows[a.Hwnd] = Max(a);
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
-    Check(Timer.LastInterval == 100, "New work restores the fast cadence");
+    Check(Timer.Running && Timer.LastInterval == 100, "New work restores the fast cadence");
+    Timer.FireAll(); // Simulate a nested message loop before the posted callback runs.
+    Check(!Timer.Running, "An early timer tick can go idle before delivery");
     ui.Drain(); Timer.FireAll();
-    Check(Timer.LastInterval == 100 && manager.Maximized.Count == 0,
+    Check(Timer.Running && Timer.LastInterval == 100 && manager.Maximized.Count == 0,
         "A not-yet-due admission keeps the fast cadence");
     Ready(ui, a);
-    Check(manager.Maximized.Count == 1 && Timer.LastInterval == 1000,
-        "Completed work returns to the idle cadence");
+    Check(manager.Maximized.Count == 1 && !Timer.Running,
+        "Completed work with no tracked window stops the timer");
+});
+Scenario((ui, manager, tracker) =>
+{
+    Check(AdvanceMonitor(3_600_000) == 0, "No monitor ticks in an idle hour");
+    NativeMethods.Windows[b.Hwnd] = Max(b);
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    Check(AdvanceMonitor(100) == 1 && Timer.LastInterval == 1000 && manager.CleanupScans == 1,
+        "Hotkey tracking restarts lifecycle scans without a WinEvent");
+    Check(AdvanceMonitor(60_000) == 60 && manager.CleanupScans == 61,
+        "Tracking keeps one lifecycle scan per second after the first tick");
+    tracker.Entries.Clear();
+    manager.SetLifecycleChecks(false);
+    Check(!Timer.Running, "Releasing the last window stops lifecycle scans immediately");
+    Check(AdvanceMonitor(3_600_000) == 0, "No monitor ticks in the hour after release");
 });
 Scenario((ui, manager, tracker) =>
 {
@@ -362,6 +393,117 @@ Scenario((ui, manager, tracker) =>
     Check(manager.CleanupScans == 2 && manager.Destroyed.SequenceEqual(new[] { b.Hwnd }),
         "On-time lifecycle scan handles a missed destroy event");
 });
+foreach (bool mouse in new[] { true, false })
+{
+    Scenario((ui, manager, tracker) =>
+    {
+        NativeMethods.Windows[b.Hwnd] = Max(b);
+        tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+        int reads = NativeMethods.ForegroundReads;
+        NativeMethods.LeftDown = mouse;
+        NativeMethods.Moving = !mouse;
+        Timer.FireAll();
+        Check(Timer.LastInterval == 1000 && NativeMethods.ForegroundReads == reads,
+            "A visible tracked window needs no foreground probe or fast polling during input");
+
+        // No destroy event. A passive scan should find the missing HWND without touching the Shell.
+        NativeMethods.Windows.Remove(b.Hwnd);
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        Check(manager.Destroyed.Count == 0 && Timer.LastInterval == 500,
+            "A missed destroy during input waits for a slower bounded retry");
+        NativeMethods.LeftDown = NativeMethods.Moving = false;
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        Check(manager.Destroyed.SequenceEqual(new[] { b.Hwnd }),
+            "The first unblocked retry handles the missed destroy");
+    });
+    Scenario((ui, manager, tracker) =>
+    {
+        tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+        NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+        NativeMethods.LeftDown = mouse;
+        NativeMethods.Moving = !mouse;
+        // No hide event. Hold input longer than the debounce period.
+        for (int i = 0; i < 3; i++)
+        {
+            TestEnvironment.TickCount64 = Timer.NextTick;
+            Timer.FireAll();
+            Check(Timer.LastInterval == 500 && manager.HiddenChecks == 0 && manager.CleanupScans == 0,
+                "A missed hide retries without desktop queries or cleanup while input is active");
+        }
+        NativeMethods.LeftDown = NativeMethods.Moving = false;
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        Check(manager.HiddenChecks == 1 && manager.Hidden.Count == 0,
+            "Only the first unblocked sample starts the hide debounce");
+        TestEnvironment.TickCount64 = Timer.NextTick;
+        Timer.FireAll();
+        Check(manager.Hidden.SequenceEqual(new[] { b.Hwnd }),
+            "A persistent missed hide completes without another WinEvent");
+    });
+}
+Scenario((ui, manager, tracker) =>
+{
+    tracker.Entries[a.Hwnd] = new TrackingEntry(a, Guid.NewGuid());
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.LeftDown = NativeMethods.Moving = true;
+    Timer.FireAll(); // b disappeared without a destroy event.
+    long retry = Timer.NextTick;
+    TestEnvironment.TickCount64 = retry - 50;
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_MOVESIZESTART, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    ui.Drain();
+    Check(Timer.NextTick == retry, "A late drag cannot postpone a missed destroy retry");
+    NativeMethods.LeftDown = false;
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(manager.Restored.Count == 0 && manager.Destroyed.Count == 0 && Timer.LastInterval == 100,
+        "Mouse release alone cannot restore or clean up during a move loop");
+    NativeMethods.Moving = false;
+    NativeMethods.Fire(NativeMethods.EVENT_SYSTEM_MOVESIZEEND, a.Hwnd);
+    ui.Drain();
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(manager.Restored.SequenceEqual(new[] { a.Hwnd }) && manager.Destroyed.SequenceEqual(new[] { b.Hwnd }),
+        "The first tick after drag end restores the window and recovers the missed destroy");
+});
+Scenario((ui, manager, tracker) =>
+{
+    tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.LeftDown = true;
+    Timer.FireAll();
+    Check(Timer.LastInterval == 500 && manager.Hidden.Count == 0,
+        "An input-blocked passive scan defers a newly hidden window");
+    NativeMethods.Windows[b.Hwnd] = Normal(b);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, b.Hwnd);
+    ui.Drain();
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(Timer.LastInterval == 100 && manager.Restored.Count == 0,
+        "A queued restore preempts the slower retry and still waits for input to end");
+    NativeMethods.LeftDown = false;
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(manager.Restored.SequenceEqual(new[] { b.Hwnd }), "Restore runs at the fast cadence after release");
+});
+Scenario((ui, manager, tracker) =>
+{
+    var entry = tracker.Entries[b.Hwnd] = new TrackingEntry(b, Guid.NewGuid());
+    NativeMethods.Windows[b.Hwnd] = Max(b) with { Eligible = false, Reason = "hidden" };
+    manager.PendingHiddenCleanup = entry;
+    NativeMethods.Moving = true;
+    Timer.FireAll();
+    Check(Timer.LastInterval == 100 && manager.CleanupScans == 0,
+        "Blocked pending cleanup keeps the fast retry without touching the Shell");
+    NativeMethods.Moving = false;
+    TestEnvironment.TickCount64 = Timer.NextTick;
+    Timer.FireAll();
+    Check(manager.Hidden.SequenceEqual(new[] { b.Hwnd }), "Pending cleanup resumes after the move");
+});
 Scenario((ui, manager, tracker) =>
 {
     NativeMethods.Windows[b.Hwnd] = Max(b);
@@ -433,6 +575,54 @@ Scenario((ui, manager, tracker) =>
     Ready(ui, a);
     Check(manager.Maximized.SequenceEqual(new[] { a.Hwnd }), "A fresh transition is accepted after coalescing");
 });
+Scenario((ui, manager, tracker) =>
+{
+    Timer.FireAll();
+    int idle = Timer.LastInterval, snapshots = NativeMethods.Snapshots, shiftReads = NativeMethods.ShiftReads;
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 0 && Timer.LastInterval == idle && NativeMethods.Snapshots == snapshots + 100,
+        "Identical maximized samples still verify eligibility without posting or waking the timer");
+
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 2 && NativeMethods.ShiftReads == shiftReads + 1,
+        "A queued restore and maximize retain both edges with one Shift query");
+    NativeMethods.ShiftDown = true;
+    ui.Drain();
+    TestEnvironment.TickCount64 += 199;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 0, "Later duplicates leave the original pending transition alone");
+    Timer.FireAll();
+    Check(manager.Maximized.Count == 0, "The first maximize still observes its debounce");
+    TestEnvironment.TickCount64++;
+    Timer.FireAll();
+    Check(manager.Maximized.SequenceEqual(new[] { a.Hwnd }),
+        "The first maximize keeps its callback-time modifier and original deadline");
+}, initialMaximized: true);
+Scenario((ui, manager, tracker) =>
+{
+    QueueNativeClick(ui, manager, a, false);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    ui.Drain();
+    Check(!manager.NormalClicks.MayHaveIntent(a.Hwnd),
+        "A queued native click observes even an unchanged maximize and clears on restore");
+
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 3, "A change in eligibility separates otherwise identical maximized samples");
+    Ready(ui, a);
+    Check(manager.Maximized.Count == 0, "Regaining eligibility while maximized only reseeds the baseline");
+}, initialMaximized: true);
 Scenario((ui, manager, tracker) =>
 {
     QueueNativeClick(ui, manager, a, true);

@@ -18,10 +18,13 @@ internal sealed class FullScreenManager
     private bool _operationInProgress;
     internal bool IsBusy => _operationInProgress;
     internal NormalMaximizeIntent NormalClicks { get; } = new();
+    private const int CleanupRetryMs = 1000;
+    private const int MaxCleanupRetryMs = 30_000;
     private enum CleanupReason { Restore, ObservedRestore, Hidden, Destroyed, Rollback }
     private sealed record CleanupRequest(TrackingEntry Entry, CleanupReason Reason)
     {
         public long RetryAt { get; set; }
+        public int FailureDelayMs { get; set; } = CleanupRetryMs;
         public bool SwitchedBack { get; set; }
     }
     private readonly Dictionary<IntPtr, CleanupRequest> _pendingCleanup = new();
@@ -52,6 +55,9 @@ internal sealed class FullScreenManager
         });
     }
 
+    internal bool NeedsLifecycleChecks => _tracker.Count != 0 || HasPendingCleanup;
+    internal event Action<bool>? LifecycleChecksChanged;
+
     private void RunOperation(Action action)
     {
         // COM can pump messages on the STA. Do not mutate desktop state reentrantly.
@@ -61,9 +67,16 @@ internal sealed class FullScreenManager
             Trace.WriteLine("FullScreenManager: Ignoring reentrant desktop operation.");
             return;
         }
+        bool neededBefore = NeedsLifecycleChecks;
         _operationInProgress = true;
         try { action(); }
-        finally { _operationInProgress = false; }
+        finally
+        {
+            _operationInProgress = false;
+            // Notify once after the whole operation, including rollback and batched restores.
+            bool needed = NeedsLifecycleChecks;
+            if (needed != neededBefore) LifecycleChecksChanged?.Invoke(needed);
+        }
     }
 
     /// <summary>
@@ -290,10 +303,13 @@ internal sealed class FullScreenManager
 
     internal void ResetAfterExplorerRestart()
     {
+        bool neededBefore = NeedsLifecycleChecks;
         foreach (var pending in _pendingMaximizes.Values) pending.Timer.Dispose();
         _pendingMaximizes.Clear();
         _pendingCleanup.Clear();
         _tracker.ClearAll();
+        // A Shell call can pump this reset mid-toggle. RunOperation reports the final state.
+        if (neededBefore && !_operationInProgress) LifecycleChecksChanged?.Invoke(false);
     }
 
     /// <summary>
@@ -352,14 +368,24 @@ internal sealed class FullScreenManager
         if (entry == null) return;
         if (reason == CleanupReason.Restore) CancelMaximize(entry);
         var request = _pendingCleanup.GetValueOrDefault(hwnd);
-        // Visibility observations must not replace a durable user or rollback request.
-        if (request != null && ReferenceEquals(request.Entry, entry)
-            && (request.Reason == CleanupReason.Rollback ||
-                (request.Reason == CleanupReason.Restore && reason is CleanupReason.ObservedRestore or CleanupReason.Hidden)))
-            return;
-        if (request == null || !ReferenceEquals(request.Entry, entry) || request.Reason != reason)
+        if (request != null && !ReferenceEquals(request.Entry, entry)) request = null;
+        // A fresh user request can retry now. Keep rollback semantics and any completed switch.
+        if (reason == CleanupReason.Restore && request?.Reason is CleanupReason.Restore or CleanupReason.Rollback)
         {
-            request = new CleanupRequest(entry, reason);
+            request.FailureDelayMs = CleanupRetryMs;
+            TryCompleteCleanup(request);
+            return;
+        }
+        // Visibility observations must not replace a durable user or rollback request.
+        if (request?.Reason == CleanupReason.Rollback ||
+            (request?.Reason == CleanupReason.Restore && reason is CleanupReason.ObservedRestore or CleanupReason.Hidden))
+            return;
+        if (request?.Reason != reason)
+        {
+            request = new CleanupRequest(entry, reason)
+            {
+                SwitchedBack = reason == CleanupReason.Restore && request?.SwitchedBack == true
+            };
             _pendingCleanup[hwnd] = request;
         }
         if (request.RetryAt <= _tickCount()) TryCompleteCleanup(request);
@@ -412,7 +438,7 @@ internal sealed class FullScreenManager
             _pendingCleanup.Remove(entry.Hwnd);
             return;
         }
-        request.RetryAt = _tickCount() + 1000;
+        request.RetryAt = _tickCount() + CleanupRetryMs;
         bool alive = NativeMethods.MatchesWindow(entry.Identity);
         if (InputActive(entry, alive)) return;
         if (request.Reason == CleanupReason.Destroyed && alive) return;
@@ -428,16 +454,25 @@ internal sealed class FullScreenManager
         if (!CanRemove(request, afterLookup: false)) return;
         bool SwitchBack(IVirtualDesktop fallback)
         {
+            if (request.SwitchedBack) return true;
             if (!_vds.SwitchToDesktop(fallback, _settings.AnimateDesktopSwitches)) return false;
             request.SwitchedBack = true;
             return true;
         }
         bool restore = request.Reason is CleanupReason.Restore or CleanupReason.ObservedRestore;
-        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId, out var currentBefore,
-                () => CanRemove(request, afterLookup: true), restore ? SwitchBack : null))
+        bool deferred = false;
+        bool CanRemoveAfterLookup()
         {
-            // Count backoff from the end of a slow Shell failure.
-            request.RetryAt = _tickCount() + 1000;
+            deferred = !CanRemove(request, afterLookup: true);
+            return !deferred;
+        }
+        if (!_vds.RemoveDesktop(entry.TempDesktopId, entry.OriginalDesktopId, out var currentBefore,
+                CanRemoveAfterLookup, restore ? SwitchBack : null))
+        {
+            // Measure from the end of the Shell call. Input can start during lookup
+            // and should only defer cleanup for the usual one second.
+            request.RetryAt = _tickCount() + (deferred ? CleanupRetryMs : request.FailureDelayMs);
+            if (!deferred) request.FailureDelayMs = Math.Min(request.FailureDelayMs * 2, MaxCleanupRetryMs);
             return;
         }
 

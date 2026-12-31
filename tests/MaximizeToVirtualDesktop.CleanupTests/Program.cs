@@ -22,6 +22,115 @@ Check(f.Tracker.Count == 0 && TrackerPersistence.Saved.Count == 0, "Successful r
 Check(f.Vds.RemoveCalls == 2, "Successful retry is attempted exactly once");
 
 f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Vds.DuringRemove = () => f.Now += 1200;
+NativeMethods.Windows.Remove(f.Hwnd);
+f.Manager.CleanupStaleEntries();
+foreach (int delay in new[] { 1000, 2000, 4000, 8000, 16000, 30000, 30000 })
+{
+    int attempts = f.Vds.RemoveCalls;
+    f.Now += delay - 1;
+    f.Manager.CleanupStaleEntries();
+    Check(f.Vds.RemoveCalls == attempts, $"Stale scans respect the {delay} ms retry delay");
+    f.Now++;
+    f.Manager.CleanupStaleEntries();
+    Check(f.Vds.RemoveCalls == attempts + 1, $"Cleanup retries once after {delay} ms");
+}
+f.Vds.RemoveSucceeds = true;
+f.Now += 30000;
+f.Manager.CleanupStaleEntries();
+Check(f.Tracker.Count == 0 && !f.Manager.HasPendingCleanup, "Cleanup can recover after reaching the cap");
+
+f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Manager.Restore(f.Hwnd);
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+Check(f.Vds.RemoveCalls == 2, "Observations cannot preempt an explicit restore's backoff");
+f.Manager.Toggle(f.Hwnd);
+Check(f.Vds.RemoveCalls == 3, "A new explicit restore retries immediately");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 0 && f.Vds.SwitchCalls == 1,
+    "An explicit retry resets backoff without replaying the return slide");
+
+foreach (bool observed in new[] { false, true })
+{
+    f = new Fixture();
+    f.Vds.RemoveSucceeds = false;
+    if (observed)
+    {
+        f.Window.Placement.showCmd = NativeMethods.SW_SHOWNORMAL;
+        f.Manager.RestoreObserved(f.Tracker.Get(f.Hwnd)!);
+    }
+    else f.Manager.Restore(f.Hwnd);
+    Check(f.Vds.SwitchCalls == 1 && f.Vds.Current == f.Original && f.Manager.HasPendingCleanup,
+        "The return slide succeeded but removal is still pending");
+
+    // The Shell can report the temporary desktop again before removal succeeds.
+    f.Vds.Current = f.Temp;
+    f.Manager.Toggle(f.Hwnd);
+    Check(f.Vds.RemoveCalls == 2 && f.Vds.SwitchCalls == 1,
+        $"Explicit retry must not replay a completed slide (observed={observed})");
+    f.Vds.RemoveSucceeds = true;
+    f.Now += 1000;
+    f.Manager.RetryPendingCleanup(f.Now);
+    Check(f.Vds.RemoveCalls == 3 && f.Vds.SwitchCalls == 1 && f.Window.Desktop == f.Original
+        && !f.Manager.HasPendingCleanup && f.Tracker.Count == 0 && TrackerPersistence.Saved.Count == 0,
+        "Scheduled recovery removes the desktop without another switch");
+}
+
+f = new Fixture();
+f.Vds.RemoveSucceeds = false;
+f.Manager.Restore(f.Hwnd);
+f.Now += 1000;
+f.Vds.DuringLookup = () => f.Window.Moving = true;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 1, "Input during a retry defers removal");
+f.Window.Moving = false;
+f.Vds.DuringLookup = null;
+f.Vds.RemoveSucceeds = true;
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Tracker.Count == 0, "An input deferral still lasts one second after a Shell failure");
+
+f = new Fixture(tracked: false);
+f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Vds.MoveSucceeds = false;
+f.Vds.RemoveSucceeds = false;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+f.Vds.RemoveSucceeds = true;
+f.Manager.RestoreAll();
+Check(f.Vds.RemoveCalls == 2 && f.Tracker.Count == 0
+    && NativeMethods.PlacementWrites == 0 && NativeMethods.ForegroundWrites == 0,
+    "Restore All retries pending rollback immediately without taking over the window");
+
+f = new Fixture(tracked: false);
+f.Window.Placement.showCmd = NativeMethods.SW_MAXIMIZE;
+f.Vds.SwitchSucceeds = false;
+f.Vds.RemoveSucceeds = false;
+f.Manager.MaximizeToDesktop(f.Hwnd);
+f.Now += 1000;
+f.Manager.RetryPendingCleanup(f.Now);
+f.Manager.RestoreAll();
+Check(f.Vds.RemoveCalls == 3 && f.Manager.HasPendingCleanup
+    && TrackerPersistence.Saved.Single().TempDesktopId == f.Tracker.Get(f.Hwnd)!.TempDesktopId,
+    "Failed Restore All retries rollback immediately and retains ownership");
+f.Vds.RemoveSucceeds = true;
+f.Now += 999;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 3, "Rollback waits for the full reset delay");
+f.Now++;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(f.Vds.RemoveCalls == 4 && f.Vds.SwitchCalls == 1 && f.Window.Desktop == f.Original
+    && f.Tracker.Count == 0 && !f.Manager.HasPendingCleanup && TrackerPersistence.Saved.Count == 0
+    && NativeMethods.PlacementWrites == 0 && NativeMethods.ForegroundWrites == 0,
+    "Rollback recovers after one second without taking over the window");
+
+f = new Fixture();
 f.Window.Visible = false;
 f.Manager.HandleWindowHidden(f.Hwnd);
 Check(f.Tracker.Count == 0 && NativeMethods.IsWindow(f.Hwnd), "Hidden window remains alive after cleanup");
@@ -93,6 +202,56 @@ f.Vds.RemoveSucceeds = true; f.Now += 1001;
 f.Manager.CleanupStaleEntries();
 Check(f.Tracker.Count == 0 && f.Vds.RemoveCalls == 2 && NativeMethods.PlacementWrites == 1,
     "An explicit toggle still retries while the tracked window is maximized");
+
+f = new Fixture(tracked: false);
+var lifecycle = new List<bool>();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+f.Manager.Toggle(f.Hwnd);
+Check(lifecycle.SequenceEqual([true]), "First hotkey toggle starts lifecycle checks");
+f.Vds.RemoveSucceeds = false;
+f.Manager.RestoreAll();
+Check(lifecycle.SequenceEqual([true]), "Failed removal keeps lifecycle checks running");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1001;
+f.Manager.CleanupStaleEntries();
+Check(lifecycle.SequenceEqual([true, false]), "Last successful retry stops both periodic checks");
+f.Manager.Toggle(f.Hwnd);
+f.Manager.ResetAfterExplorerRestart();
+Check(lifecycle.SequenceEqual([true, false, true, false]), "Explorer reset stops lifecycle checks");
+
+f = new Fixture();
+f.TrackAnother(2000);
+lifecycle.Clear();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+NativeMethods.Windows.Remove(2000);
+f.Manager.HandleWindowDestroyed(2000);
+Check(lifecycle.Count == 0 && f.Manager.NeedsLifecycleChecks, "Closing one of two windows keeps monitoring");
+NativeMethods.Windows.Remove(f.Hwnd);
+f.Vds.RemoveSucceeds = false;
+f.Manager.HandleWindowDestroyed(f.Hwnd);
+Check(lifecycle.Count == 0 && f.Manager.HasPendingCleanup, "Last close keeps monitoring until removal succeeds");
+f.Vds.RemoveSucceeds = true;
+f.Now += 1001;
+f.Manager.RetryPendingCleanup(f.Now);
+Check(lifecycle.SequenceEqual([false]) && !f.Manager.NeedsLifecycleChecks,
+    "The monitor retry stops checks after the last close");
+
+f = new Fixture();
+lifecycle.Clear();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+NativeMethods.Windows[2000] = new NativeMethods.Window { Desktop = f.Original };
+f.Vds.DuringRead = f.Manager.ResetAfterExplorerRestart;
+f.Manager.Toggle(2000);
+Check(!f.Tracker.IsTracked(f.Hwnd) && f.Tracker.IsTracked(2000) && lifecycle.Count == 0,
+    "Explorer reset during a new toggle must not leave checks disabled for the new window");
+
+f = new Fixture();
+lifecycle.Clear();
+f.Manager.LifecycleChecksChanged += lifecycle.Add;
+f.Vds.DuringRemove = f.Manager.ResetAfterExplorerRestart;
+NativeMethods.Windows.Remove(f.Hwnd);
+f.Manager.HandleWindowDestroyed(f.Hwnd);
+Check(lifecycle.SequenceEqual([false]), "Explorer reset during last close signals idle only once");
 
 f = new Fixture();
 f.Vds.RemoveSucceeds = false;
