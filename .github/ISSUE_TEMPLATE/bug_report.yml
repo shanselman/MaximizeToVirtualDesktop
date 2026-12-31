@@ -1,0 +1,103 @@
+name: Bug report
+description: Report a reproducible problem with MaximizeToVirtualDesktop
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve MaximizeToVirtualDesktop. Please include enough detail to reproduce the problem safely.
+
+  - type: input
+    id: app-version
+    attributes:
+      label: MaximizeToVirtualDesktop version
+      description: Find this in the downloaded zip filename, or right-click the .exe and choose Properties > Details.
+      placeholder: v0.2.1
+    validations:
+      required: true
+
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version and OS build
+      description: Run winver and copy the version and OS build.
+      placeholder: Windows 11 24H2, OS Build 26100.4652
+    validations:
+      required: true
+
+  - type: dropdown
+    id: trigger
+    attributes:
+      label: Trigger
+      description: Which action was being used when the problem occurred?
+      options:
+        - Hotkey
+        - Shift+click maximize
+        - Both
+        - Restore or un-maximize
+        - Closing a window
+        - Application startup or exit
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: affected-app
+    attributes:
+      label: Affected application
+      description: Name the application and whether it uses a custom title bar or runs as Administrator.
+      placeholder: Windows Terminal, not elevated
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Display and session environment
+      description: Include monitor count, virtual desktop count, RDP or VM use, and whether the affected app is elevated.
+      placeholder: Two monitors, one existing virtual desktop, local session, application is not elevated
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Start from a fresh app launch and list each action in order.
+      placeholder: |
+        1. Launch MaximizeToVirtualDesktop.
+        2. Open Notepad.
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include what remained responsive and what stopped responding.
+    validations:
+      required: true
+
+  - type: textarea
+    id: recovery
+    attributes:
+      label: Recovery
+      description: Explain how you recovered and whether exiting the app or restarting Windows Explorer helped.
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Add logs, screenshots, or a short screen recording if available. Do not include sensitive information.
