@@ -63,6 +63,7 @@ internal sealed class TrayApplication : Form
         // Periodic cleanup of stale entries (every 30 seconds)
         _cleanupTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
         _cleanupTimer.Tick += (_, _) => _manager.CleanupStaleEntries();
+        _manager.LifecycleChecksChanged += SetCleanupEnabled;
     }
 
     protected override CreateParams CreateParams
@@ -155,11 +156,13 @@ internal sealed class TrayApplication : Form
         _ = CheckForUpdatesAsync();
     }
 
+    private void SetCleanupEnabled(bool enabled) => _cleanupTimer.Enabled = enabled;
+
     private void StartMonitoring()
     {
         _monitor.Start();
         _mouseHook.Install();
-        _cleanupTimer.Start();
+        SetCleanupEnabled(_manager.NeedsLifecycleChecks);
 
         // Register hotkey if not already registered
         if (!NativeMethods.RegisterHotKey(Handle, HOTKEY_ID,
@@ -607,6 +610,7 @@ internal sealed class TrayApplication : Form
         _retryTimer?.Stop();
         _retryTimer?.Dispose();
 
+        _manager.LifecycleChecksChanged -= SetCleanupEnabled;
         _cleanupTimer.Stop();
         _cleanupTimer.Dispose();
 
