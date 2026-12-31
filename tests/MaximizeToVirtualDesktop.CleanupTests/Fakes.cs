@@ -24,11 +24,6 @@ namespace MaximizeToVirtualDesktop
         internal static int Releases;
         public static int ReleaseComObject(object value) => ++Releases;
     }
-    internal sealed class AppSettings
-    {
-        public bool ShowSwitchPopup { get; set; }
-        public bool AnimateDesktopSwitches { get; set; } = true;
-    }
     internal static class NotificationOverlay
     {
         public static void ShowNotification(string title, string text = "", IntPtr hwnd = default) { }
@@ -49,7 +44,7 @@ namespace MaximizeToVirtualDesktop
         public bool RemoveSucceeds = true, MoveSucceeds = true, SwitchSucceeds = true;
         public int RemoveCalls, MoveCalls, DesktopReads;
         public readonly HashSet<Guid> Desktops = new();
-        public Action? DuringRemove, DuringLookup, DuringRead, DuringSwitch;
+        public Action? DuringRemove, DuringLookup, DuringRead, DuringSwitch, AfterMove;
         public bool CurrentUnavailable;
         public Guid? GetCurrentDesktopId() { DesktopReads++; return CurrentUnavailable ? null : Current; }
         public Guid? GetDesktopIdForWindow(IntPtr hwnd)
@@ -70,6 +65,7 @@ namespace MaximizeToVirtualDesktop
             MoveCalls++;
             if (!MoveSucceeds || !NativeMethods.Windows.TryGetValue(hwnd, out var w)) return false;
             w.Desktop = ((FakeDesktop)desktop).Id;
+            AfterMove?.Invoke();
             return true;
         }
         public bool? LastSwitchAnimated { get; private set; }
@@ -138,15 +134,21 @@ namespace MaximizeToVirtualDesktop.Interop
             public bool Visible = true, Minimized, Moving, Elevated, PlacementUnavailable;
             public bool CloakKnown = true;
             public uint Cloak;
+            public bool PlacementRejected;
+            public bool? TransitionsDisabled = false;
             public Guid Desktop;
             public WINDOWPLACEMENT Placement = new() { showCmd = SW_MAXIMIZE };
         }
         public static readonly Dictionary<IntPtr, Window> Windows = new();
-        public static int PlacementWrites, ShowCalls, ForegroundWrites;
+        public static int PlacementWrites, ShowCalls, ForegroundWrites, TransitionWrites;
+        public static Action? DuringShow;
         public static bool MouseDown;
         public static IntPtr Foreground;
         public const int VK_LBUTTON = 1, SW_MAXIMIZE = 3;
+        public const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4;
+        public const uint VK_X = 0x58, VK_P = 0x50;
         public const uint SW_SHOWNORMAL = 1;
+        public const int SW_SHOWNOACTIVATE = 4;
         public record struct RECT(int Left, int Top, int Right, int Bottom);
         public struct WINDOWPLACEMENT
         {
@@ -158,6 +160,8 @@ namespace MaximizeToVirtualDesktop.Interop
         {
             Windows.Clear();
             PlacementWrites = ShowCalls = ForegroundWrites = FakeMarshal.Releases = 0;
+            TransitionWrites = 0;
+            DuringShow = null;
             MouseDown = false;
             Foreground = 0;
             System.Windows.Forms.Timer.Running.Clear();
@@ -181,13 +185,23 @@ namespace MaximizeToVirtualDesktop.Interop
         public static bool SetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement)
         {
             PlacementWrites++;
-            if (!Windows.TryGetValue(hwnd, out var w)) return false;
-            w.Placement = placement; return true;
+            if (!Windows.TryGetValue(hwnd, out var w) || w.PlacementRejected) return false;
+            w.Placement = placement;
+            if (placement.showCmd == SW_SHOWNOACTIVATE) w.Placement.showCmd = SW_SHOWNORMAL;
+            return true;
         }
         public static bool ShowWindow(IntPtr hwnd, int command)
         {
             ShowCalls++;
             Windows[hwnd].Placement.showCmd = (uint)command;
+            DuringShow?.Invoke();
+            return true;
+        }
+        public static bool? GetTransitionsDisabled(IntPtr hwnd) => Windows[hwnd].TransitionsDisabled;
+        public static bool SetTransitionsDisabled(IntPtr hwnd, bool disabled)
+        {
+            TransitionWrites++;
+            Windows[hwnd].TransitionsDisabled = disabled;
             return true;
         }
         public static bool SetForegroundWindow(IntPtr hwnd) { ForegroundWrites++; Foreground = hwnd; return true; }

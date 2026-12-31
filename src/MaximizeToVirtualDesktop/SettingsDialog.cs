@@ -19,6 +19,7 @@ internal sealed class SettingsDialog : Form
     private readonly CheckBox _chkInvertShiftClick;
     private readonly CheckBox _chkShowSwitchPopup;
     private readonly CheckBox _chkAnimateDesktopSwitches;
+    private readonly CheckBox _chkAnimateWindowMaximization;
     private Button _btnStartup = null!;
 
     // (display name, VK code) pairs for the key combo boxes
@@ -65,7 +66,7 @@ internal sealed class SettingsDialog : Form
         y += grpPin.Height + 12;
 
         // Behavior group
-        var grpBehavior = new GroupBox { Text = "Behavior", Location = new Point(margin, y), Size = new Size(grpW, 124) };
+        var grpBehavior = new GroupBox { Text = "Behavior", Location = new Point(margin, y), Size = new Size(grpW, 154) };
         Controls.Add(grpBehavior);
         _chkShowSwitchPopup = new CheckBox
         {
@@ -92,6 +93,14 @@ internal sealed class SettingsDialog : Form
             Location = new Point(10, 84),
         };
         grpBehavior.Controls.Add(_chkAnimateDesktopSwitches);
+        _chkAnimateWindowMaximization = new CheckBox
+        {
+            Text = "Animate window maximization",
+            AutoSize = true,
+            Checked = settings.AnimateWindowMaximization,
+            Location = new Point(10, 114),
+        };
+        grpBehavior.Controls.Add(_chkAnimateWindowMaximization);
         y += grpBehavior.Height + 12;
 
         // Manage Startup group
@@ -208,6 +217,7 @@ internal sealed class SettingsDialog : Form
 
         _chkShowSwitchPopup.Checked = true;
         _chkAnimateDesktopSwitches.Checked = true;
+        _chkAnimateWindowMaximization.Checked = false;
         _chkInvertShiftClick.Checked = false;
     }
 
@@ -272,6 +282,7 @@ internal sealed class SettingsDialog : Form
         _settings.PinHotkeyKey       = _cmbPinKey.SelectedIndex >= 0 ? SupportedKeys[_cmbPinKey.SelectedIndex].Vk : NativeMethods.VK_P;
         _settings.ShowSwitchPopup    = _chkShowSwitchPopup.Checked;
         _settings.AnimateDesktopSwitches = _chkAnimateDesktopSwitches.Checked;
+        _settings.AnimateWindowMaximization = _chkAnimateWindowMaximization.Checked;
         _settings.InvertShiftClick   = _chkInvertShiftClick.Checked;
     }
 
