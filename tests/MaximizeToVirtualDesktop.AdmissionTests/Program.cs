@@ -435,6 +435,54 @@ Scenario((ui, manager, tracker) =>
 });
 Scenario((ui, manager, tracker) =>
 {
+    Timer.FireAll();
+    int idle = Timer.LastInterval, snapshots = NativeMethods.Snapshots, shiftReads = NativeMethods.ShiftReads;
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 0 && Timer.LastInterval == idle && NativeMethods.Snapshots == snapshots + 100,
+        "Identical maximized samples still verify eligibility without posting or waking the timer");
+
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    for (int i = 0; i < 100; ++i)
+        NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 2 && NativeMethods.ShiftReads == shiftReads + 1,
+        "A queued restore and maximize retain both edges with one Shift query");
+    NativeMethods.ShiftDown = true;
+    ui.Drain();
+    TestEnvironment.TickCount64 += 199;
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 0, "Later duplicates leave the original pending transition alone");
+    Timer.FireAll();
+    Check(manager.Maximized.Count == 0, "The first maximize still observes its debounce");
+    TestEnvironment.TickCount64++;
+    Timer.FireAll();
+    Check(manager.Maximized.SequenceEqual(new[] { a.Hwnd }),
+        "The first maximize keeps its callback-time modifier and original deadline");
+}, initialMaximized: true);
+Scenario((ui, manager, tracker) =>
+{
+    QueueNativeClick(ui, manager, a, false);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Normal(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    ui.Drain();
+    Check(!manager.NormalClicks.MayHaveIntent(a.Hwnd),
+        "A queued native click observes even an unchanged maximize and clears on restore");
+
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a) with { Eligible = false, Reason = "hidden" };
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    NativeMethods.Windows[a.Hwnd] = Max(a);
+    NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
+    Check(ui.Pending == 3, "A change in eligibility separates otherwise identical maximized samples");
+    Ready(ui, a);
+    Check(manager.Maximized.Count == 0, "Regaining eligibility while maximized only reseeds the baseline");
+}, initialMaximized: true);
+Scenario((ui, manager, tracker) =>
+{
     QueueNativeClick(ui, manager, a, true);
     NativeMethods.Fire(NativeMethods.EVENT_OBJECT_LOCATIONCHANGE, a.Hwnd);
     ui.Drain();

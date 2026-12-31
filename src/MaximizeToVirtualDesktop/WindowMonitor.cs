@@ -171,20 +171,19 @@ internal sealed class WindowMonitor : IDisposable
         // the debounce and does not need an eligibility snapshot.
         bool sample = entry == null && (location || type == NativeMethods.EVENT_SYSTEM_MOVESIZESTART
             || foregroundVisibility);
+        var snapshot = sample ? NativeMethods.ReadAutomaticMaximizeSnapshot(window, validatedRoot: true) : default;
+        // A queued change takes precedence over the delivered baseline. Keep the
+        // first transition's time and modifier, and never skip native click intent.
+        if (location && snapshot.Eligible && !_manager.NormalClicks.MayHaveIntent(hwnd)
+            && (_lastPosted == null ? _automatic.IsKnownState(window, snapshot.Maximized)
+                : _lastPosted.Type == type && _lastPosted.Sample == snapshot)) return;
+
         bool trigger = false;
-        if (location && entry == null && !_manager.IsBusy)
+        if (location && snapshot.Eligible && snapshot.Maximized && !_manager.IsBusy)
         {
             bool shift = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
             trigger = _settings.InvertShiftClick ? !shift : shift;
         }
-        var snapshot = sample ? NativeMethods.ReadAutomaticMaximizeSnapshot(window, validatedRoot: true) : default;
-        // Read every potentially relevant transition. An unchanged eligible
-        // normal state has no effect if there is no click or queued invalidation.
-        if (location && snapshot.Eligible && !snapshot.Maximized
-            && !_manager.NormalClicks.MayHaveIntent(hwnd)
-            && (_lastPosted == null ? _automatic.IsKnownNormal(window)
-                : _lastPosted.Type == type && _lastPosted.Sample.Eligible
-                    && !_lastPosted.Sample.Maximized && _lastPosted.Window == window)) return;
 
         Post(new(this, type, hwnd)
         {

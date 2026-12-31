@@ -33,7 +33,8 @@ internal sealed class AutomaticMaximizePolicy
 
     /// <summary>True when <paramref name="hwnd"/> is the window the baseline describes.</summary>
     public bool IsBaselineWindow(IntPtr hwnd) => _known && _window.Hwnd == hwnd;
-    internal bool IsKnownNormal(WindowIdentity window) => _known && !_maximized && _window == window;
+    internal bool IsKnownState(WindowIdentity window, bool maximized)
+        => _known && _window == window && _maximized == maximized;
 
     public void Forget(IntPtr hwnd)
     {
