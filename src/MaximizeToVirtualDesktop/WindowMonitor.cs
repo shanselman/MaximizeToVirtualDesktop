@@ -21,6 +21,7 @@ internal sealed class WindowMonitor : IDisposable
     private readonly System.Windows.Forms.Timer _timer;
     private bool _disposed;
     private bool _reconciling;
+    private int _detectionGeneration;
     private long _nextLifecycleScan;
     private readonly HiddenWindowPolicy _hidden = new();
 
@@ -30,6 +31,7 @@ internal sealed class WindowMonitor : IDisposable
     {
         public readonly uint Type = type;
         public readonly IntPtr Hwnd = hwnd;
+        public readonly int Generation = monitor._detectionGeneration;
         public WindowIdentity Window { get; init; }
         public TrackingEntry? Entry { get; init; }
         public AutomaticMaximizeSnapshot Sample { get; init; }
@@ -79,9 +81,25 @@ internal sealed class WindowMonitor : IDisposable
             Trace.WriteLine("WindowMonitor: Failed to install admission hooks.");
             return;
         }
-        _automatic.Seed(NativeMethods.ReadAutomaticMaximizeSnapshot(
+        _automatic.Seed(!_settings.DetectWindowMaximization ? default : NativeMethods.ReadAutomaticMaximizeSnapshot(
             NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow())));
         _timer.Start();
+    }
+
+    internal void ResetDetection()
+    {
+        // Invalidate even callbacks still waiting in BeginInvoke across an off/on cycle.
+        // Restore, hide and destroy observations for managed windows remain valid.
+        _detectionGeneration++;
+        _lastPosted = null;
+        _queuedBaselines.Clear();
+        foreach (var pair in _observations)
+            if (pair.Value.Entry == null) _observations.Remove(pair.Key);
+        _manager.NormalClicks.Clear();
+        if (!_disposed && _hooks.Count != 0 && _settings.DetectWindowMaximization)
+            _automatic.Seed(NativeMethods.ReadAutomaticMaximizeSnapshot(
+                NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow())));
+        else _automatic.Reset();
     }
 
     private void AddHook(uint first, uint last)
@@ -96,6 +114,7 @@ internal sealed class WindowMonitor : IDisposable
 
         if (type == NativeMethods.EVENT_SYSTEM_FOREGROUND)
         {
+            if (!_settings.DetectWindowMaximization) return;
             // Every activation starts a new epoch, including ineligible windows.
             Post(new(this, type, hwnd)
             {
@@ -105,6 +124,7 @@ internal sealed class WindowMonitor : IDisposable
         }
 
         var entry = _tracker.Get(hwnd);
+        if (entry == null && !_settings.DetectWindowMaximization) return;
         if (type == NativeMethods.EVENT_OBJECT_DESTROY)
         {
             if (entry == null && !_automatic.IsBaselineWindow(hwnd)
@@ -202,7 +222,7 @@ internal sealed class WindowMonitor : IDisposable
 
     private void Deliver(PostedEvent e)
     {
-        if (_disposed) return;
+        if (_disposed || (e.Entry == null && e.Generation != _detectionGeneration)) return;
         // A COM call can pump an earlier timer tick before this delegate runs.
         WakeFor(e);
         var hwnd = e.Hwnd;

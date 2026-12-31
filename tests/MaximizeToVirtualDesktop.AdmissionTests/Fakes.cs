@@ -58,7 +58,11 @@ namespace MaximizeToVirtualDesktop
         public const int ProcessId = 1;
         public static long TickCount64 { get; set; }
     }
-    internal sealed class AppSettings { public bool InvertShiftClick { get; set; } = true; }
+    internal sealed class AppSettings
+    {
+        public bool InvertShiftClick { get; set; } = true;
+        public bool DetectWindowMaximization { get; set; } = true;
+    }
     internal sealed record TrackingEntry(WindowIdentity Identity, Guid TempDesktopId)
     { public IntPtr Hwnd => Identity.Hwnd; }
     internal sealed class FullScreenTracker

@@ -22,7 +22,7 @@ internal sealed class TrayApplication : Form
     private readonly FullScreenTracker _tracker;
     private readonly FullScreenManager _manager;
     private readonly WindowMonitor _monitor;
-    private readonly MaximizeButtonHook _mouseHook;
+    private MaximizeButtonHook _mouseHook;
     private readonly System.Windows.Forms.Timer _cleanupTimer;
     private System.Windows.Forms.Timer? _retryTimer;
 
@@ -322,7 +322,16 @@ internal sealed class TrayApplication : Form
         using var dlg = new SettingsDialog(_settings);
         if (dlg.ShowDialog() != DialogResult.OK) return;
 
+        bool intercept = _settings.InterceptMaximizeButton;
+        bool detect = _settings.DetectWindowMaximization;
         dlg.ApplyToSettings();
+        if (intercept != _settings.InterceptMaximizeButton)
+        {
+            _mouseHook.Dispose();
+            _mouseHook = new MaximizeButtonHook(_manager, this, _settings);
+            if (_comInitialized) _mouseHook.Install();
+        }
+        if (detect != _settings.DetectWindowMaximization) _monitor.ResetDetection();
         if (!_settings.Save())
         {
             MessageBox.Show(
@@ -431,10 +440,11 @@ internal sealed class TrayApplication : Form
             var maximizeKey = FormatHotkey(_settings.HotkeyModifiers, _settings.HotkeyKey);
             var pinKey = FormatHotkey(_settings.PinHotkeyModifiers, _settings.PinHotkeyKey);
             var clickDesc = _settings.InvertShiftClick ? "Click" : "Shift+Click";
+            var alternative = _settings.InterceptMaximizeButton ? $" or {clickDesc} the maximize button" : "";
 
             _trayIcon.BalloonTipTitle = "Maximize to Virtual Desktop";
             _trayIcon.BalloonTipText =
-                $"Press {maximizeKey} or {clickDesc} the maximize button " +
+                $"Press {maximizeKey}{alternative} " +
                 "to maximize a window to its own virtual desktop.\n" +
                 $"Press {pinKey} to pin a window to all desktops.";
             _trayIcon.BalloonTipIcon = ToolTipIcon.Info;
@@ -489,9 +499,16 @@ internal sealed class TrayApplication : Form
             ? "Click any window's maximize button. Hold Shift for a normal maximize."
             : "Hold Shift and click any window's maximize button.";
 
-        AppendSection(rtb, "Maximize a Window to Its Own Desktop",
+        var triggers = new List<(string, string)>
+        {
             (maximizeKey, "Toggles the focused window to/from its own virtual desktop."),
-            (clickDesc, clickInstruction));
+        };
+        if (settings.InterceptMaximizeButton) triggers.Add((clickDesc, clickInstruction));
+        if (settings.DetectWindowMaximization)
+            triggers.Add(("Automatic detection", settings.InvertShiftClick
+                ? "Maximize the active window without holding Shift."
+                : "Hold Shift while maximizing the active window."));
+        AppendSection(rtb, "Maximize a Window to Its Own Desktop", triggers.ToArray());
 
         AppendSection(rtb, "Pin a Window to All Desktops",
             (pinKey, "Toggles pin/unpin so the focused window appears on every desktop."));
@@ -555,8 +572,10 @@ internal sealed class TrayApplication : Form
     {
         var maximize = FormatHotkey(_settings.HotkeyModifiers, _settings.HotkeyKey);
         var pin = FormatHotkey(_settings.PinHotkeyModifiers, _settings.PinHotkeyKey);
-        var click = _settings.InvertShiftClick ? "Click maximize" : "Shift+Click maximize";
-        return $"Maximize to Virtual Desktop\n{maximize} | {click} | {pin} to pin";
+        var click = _settings.InterceptMaximizeButton
+            ? (_settings.InvertShiftClick ? " | Click maximize" : " | Shift+Click maximize")
+            : "";
+        return $"Maximize to Virtual Desktop\n{maximize}{click} | {pin} to pin";
     }
 
     private static string FormatHotkey(uint modifiers, uint vk)
