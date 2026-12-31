@@ -288,9 +288,10 @@ internal sealed class WindowMonitor : IDisposable
                 }
             }
 
-            if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return;
-            var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
-            if (foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground)) return;
+            // A passive scan can check identity and visibility without probing the
+            // foreground input queue. Keep the fast input guard for pending work.
+            bool passiveScan = !HasQueuedWork && !_manager.HasPendingCleanup && !_hidden.HasCandidates;
+            if (!passiveScan && ForegroundInputActive()) return;
 
             foreach (var pair in _destroyed.ToArray())
             {
@@ -354,7 +355,19 @@ internal sealed class WindowMonitor : IDisposable
                 foreach (var entry in entries)
                 {
                     if (!ReferenceEquals(_tracker.Get(entry.Hwnd), entry)) continue;
-                    if (!NativeMethods.MatchesWindow(entry.Identity))
+                    bool alive = NativeMethods.MatchesWindow(entry.Identity);
+                    if (passiveScan)
+                    {
+                        if (alive && NativeMethods.IsWindowVisible(entry.Hwnd)) continue;
+                        // A missed destroy or hide needs the same guard before Shell calls.
+                        if (ForegroundInputActive())
+                        {
+                            _nextLifecycleScan = scanStart + 500;
+                            return;
+                        }
+                        passiveScan = false;
+                    }
+                    if (!alive)
                     {
                         _manager.HandleWindowDestroyed(entry.Hwnd);
                         continue;
@@ -375,6 +388,13 @@ internal sealed class WindowMonitor : IDisposable
         {
             _reconciling = false;
             ScheduleTick(HasQueuedWork);
+        }
+
+        static bool ForegroundInputActive()
+        {
+            if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return true;
+            var foreground = NativeMethods.ReadWindowIdentity(NativeMethods.GetForegroundWindow());
+            return foreground.IsValid && NativeMethods.IsMoveSizeActive(foreground);
         }
     }
 
